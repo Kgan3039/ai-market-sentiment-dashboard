@@ -213,7 +213,9 @@ sudo install -d -o <writer> -g <readers> -m 2750 /var/lib/ticker-narratives
     `python tools/phase0_api_benchmark.py --base-url <private-url>
     --requests 200 --warmup 10`. If nginx basic auth is enabled, also pass
     `--basic-auth-user <user>` with the password in
-    `PHASE0_BENCHMARK_PASSWORD`.
+    `PHASE0_BENCHMARK_PASSWORD`. The generated JSON deliberately omits the
+    private URL and auth identity; attach that report, not shell history or
+    environment output containing deployment details.
 
 ### Rollback
 
@@ -285,8 +287,10 @@ Record the output of each step on the B4 issue.
       `/test` and the three narrative routes, with no sentiment, prediction,
       market or dashboard routes.
 - [ ] `tools/phase0_api_benchmark.py --base-url <private-url> --requests 200
-      --warmup 10` reports p95 below 300 ms for tickers, themes and status;
-      record the live database row counts and host details beside the report.
+      --warmup 10` passes its seven-request contract preflight and reports p95
+      below 300 ms for tickers, themes and status; record the live database row
+      counts and non-sensitive host hardware details beside the sanitized
+      report.
 - [ ] Reboot: the keeper, the API, cron and nginx come back; the preflight
       passes; the API serves `200`.
 - [ ] Fixture rollback: switch back, restart the API, the page serves the

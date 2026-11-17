@@ -30,9 +30,15 @@ for entry in (ROOT / "backend", ROOT):
 
 import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from pydantic import BaseModel, ValidationError  # noqa: E402
 
 import ai.summarization as summarization  # noqa: E402
 from app.phase0 import routes as phase0_routes  # noqa: E402
+from app.phase0.schemas import (  # noqa: E402
+    MetaStatusResponse,
+    TickerListResponse,
+    TickerThemesResponse,
+)
 from app.phase0.sqlite_repository import SqliteNarrativeRepository  # noqa: E402
 from main import create_app  # noqa: E402
 from nlp.dedup.selection import cluster_fingerprint_for  # noqa: E402
@@ -399,6 +405,101 @@ def _percentile_95(samples: list[float]) -> float:
     return quantiles(samples, n=100, method="inclusive")[94]
 
 
+def _contract_model(path: str) -> type[BaseModel]:
+    route = path.split("?", 1)[0]
+    if route == "/api/v1/tickers":
+        return TickerListResponse
+    if route == "/api/v1/meta/status":
+        return MetaStatusResponse
+    if re.fullmatch(r"/api/v1/tickers/[^/]+/themes", route):
+        return TickerThemesResponse
+    raise RuntimeError(f"benchmark has no contract validator for {route}")
+
+
+def _validate_contract_payload(path: str, payload: Any) -> BaseModel:
+    model = _contract_model(path)
+    try:
+        parsed = model.model_validate(payload)
+    except ValidationError as exc:
+        issue = exc.errors(include_url=False)[0]
+        location = ".".join(str(part) for part in issue["loc"])
+        raise RuntimeError(
+            f"{path} returned invalid Phase 0 JSON at {location}: {issue['msg']}"
+        ) from exc
+
+    if isinstance(parsed, TickerListResponse):
+        actual = [(item.ticker, item.company_name) for item in parsed.tickers]
+        expected = list(TICKER_UNIVERSE.items())
+        if actual != expected:
+            raise RuntimeError(
+                f"{path} must return the exact Phase 0 ticker universe in order; "
+                f"expected {expected}, got {actual}"
+            )
+    elif isinstance(parsed, TickerThemesResponse):
+        route = path.split("?", 1)[0]
+        requested_ticker = route.split("/")[4]
+        if parsed.ticker != requested_ticker:
+            raise RuntimeError(
+                f"{path} returned ticker {parsed.ticker!r}, "
+                f"expected {requested_ticker!r}"
+            )
+    elif isinstance(parsed, MetaStatusResponse):
+        stages = [run.stage for run in parsed.last_runs]
+        if not stages:
+            raise RuntimeError(f"{path} must return at least one pipeline stage run")
+        if len(stages) != len(set(stages)):
+            raise RuntimeError(f"{path} returned duplicate pipeline stage runs")
+    return parsed
+
+
+def _validate_response(response: Any, path: str) -> BaseModel:
+    if response.status_code != 200:
+        raise RuntimeError(f"{path} returned HTTP {response.status_code}")
+    content_type = response.headers.get("content-type", "").lower()
+    if "application/json" not in content_type:
+        raise RuntimeError(f"{path} returned HTTP 200 without JSON content")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"{path} returned malformed JSON") from exc
+    return _validate_contract_payload(path, payload)
+
+
+def _validated_response(get: Callable[[str], Any], path: str) -> BaseModel:
+    return _validate_response(get(path), path)
+
+
+def _validate_endpoint_set(get: Callable[[str], Any]) -> dict[str, Any]:
+    paths = [path for group in _endpoint_groups().values() for path in group]
+    payloads = {path: _validated_response(get, path) for path in paths}
+    ticker_list = payloads["/api/v1/tickers"]
+    status = payloads["/api/v1/meta/status"]
+    assert isinstance(ticker_list, TickerListResponse)
+    assert isinstance(status, MetaStatusResponse)
+
+    if ticker_list.data_as_of != status.data_as_of:
+        raise RuntimeError(
+            "ticker-list and status data_as_of values must describe the same run"
+        )
+    for item in ticker_list.tickers:
+        path = f"/api/v1/tickers/{item.ticker}/themes"
+        themes = payloads[path]
+        assert isinstance(themes, TickerThemesResponse)
+        if item.theme_count != len(themes.themes):
+            raise RuntimeError(
+                f"{item.ticker} theme_count is {item.theme_count}, but its themes "
+                f"endpoint returned {len(themes.themes)} themes"
+            )
+
+    return {
+        "passed": True,
+        "requests": len(paths),
+        "tickers": len(ticker_list.tickers),
+        "theme_payloads": len(ticker_list.tickers),
+        "status_stages": len(status.last_runs),
+    }
+
+
 def _measure(
     get: Callable[[str], Any],
     paths: Iterable[str],
@@ -408,11 +509,7 @@ def _measure(
 ) -> dict[str, Any]:
     path_list = list(paths)
     for index in range(warmup):
-        response = get(path_list[index % len(path_list)])
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"warmup returned {response.status_code}: {response.text[:200]}"
-            )
+        _validated_response(get, path_list[index % len(path_list)])
 
     latencies = []
     response_bytes = []
@@ -421,10 +518,7 @@ def _measure(
         started = perf_counter()
         response = get(path)
         elapsed_ms = (perf_counter() - started) * 1000
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"{path} returned {response.status_code}: {response.text[:200]}"
-            )
+        _validate_response(response, path)
         latencies.append(elapsed_ms)
         response_bytes.append(len(response.content))
 
@@ -464,7 +558,8 @@ def _run_measurements(
     requests: int,
     warmup: int,
     max_p95_ms: float,
-) -> tuple[dict[str, Any], bool]:
+) -> tuple[dict[str, Any], bool, dict[str, Any]]:
+    contract_validation = _validate_endpoint_set(get)
     endpoints = {
         name: _measure(get, paths, requests=requests, warmup=warmup)
         for name, paths in _endpoint_groups().items()
@@ -472,7 +567,11 @@ def _run_measurements(
     for result in endpoints.values():
         result["target_p95_ms"] = max_p95_ms
         result["passes"] = result["p95_ms"] < max_p95_ms
-    return endpoints, all(result["passes"] for result in endpoints.values())
+    return (
+        endpoints,
+        all(result["passes"] for result in endpoints.values()),
+        contract_validation,
+    )
 
 
 def benchmark_local(
@@ -490,7 +589,7 @@ def benchmark_local(
     app = create_app(serving_profile="phase0")
     app.dependency_overrides[phase0_routes.repository_dependency] = lambda: repository
     with TestClient(app) as client:
-        endpoints, passed = _run_measurements(
+        endpoints, passed, contract_validation = _run_measurements(
             client.get,
             requests=requests,
             warmup=warmup,
@@ -504,6 +603,7 @@ def benchmark_local(
             sqlite_version=dataset["sqlite"],
         ),
         "dataset": dataset,
+        "contract_validation": contract_validation,
         "endpoints": endpoints,
         "total_measured_requests": requests * len(endpoints),
     }
@@ -522,7 +622,7 @@ def benchmark_remote(
     if basic_auth_user:
         auth = (basic_auth_user, basic_auth_password or "")
     with httpx.Client(base_url=base_url.rstrip("/"), timeout=15, auth=auth) as client:
-        endpoints, passed = _run_measurements(
+        endpoints, passed, contract_validation = _run_measurements(
             client.get,
             requests=requests,
             warmup=warmup,
@@ -531,8 +631,13 @@ def benchmark_remote(
     return {
         "passed": passed,
         "environment": _runtime_report("HTTP"),
-        "base_url": base_url,
+        "target": {
+            "kind": "remote_http",
+            "base_url_redacted": True,
+            "basic_auth": basic_auth_user is not None,
+        },
         "dataset": {"note": "Record host SQLite metrics alongside this report."},
+        "contract_validation": contract_validation,
         "endpoints": endpoints,
         "total_measured_requests": requests * len(endpoints),
     }
@@ -559,6 +664,43 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--other-stories", type=int, default=DEFAULT_OTHER_STORIES)
     parser.add_argument("--basic-auth-user")
     return parser
+
+
+def _safe_command(args: argparse.Namespace) -> str:
+    command = [Path(sys.executable).name, "tools/phase0_api_benchmark.py"]
+    if args.database is not None:
+        command.extend(["--database", "<sqlite-database>"])
+    else:
+        command.extend(["--base-url", "<private-url>"])
+    command.extend(
+        [
+            "--requests",
+            str(args.requests),
+            "--warmup",
+            str(args.warmup),
+            "--max-p95-ms",
+            str(args.max_p95_ms),
+        ]
+    )
+    if args.seed_representative:
+        command.extend(
+            [
+                "--seed-representative",
+                "--end-date",
+                args.end_date,
+                "--days",
+                str(args.days),
+                "--themes",
+                str(args.themes),
+                "--stories-per-theme",
+                str(args.stories_per_theme),
+                "--other-stories",
+                str(args.other_stories),
+            ]
+        )
+    if args.basic_auth_user:
+        command.extend(["--basic-auth-user", "<redacted-user>"])
+    return shlex.join(command)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -612,7 +754,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             basic_auth_password=password,
         )
 
-    report["command"] = shlex.join([Path(sys.executable).name, *sys.argv])
+    report["command"] = _safe_command(args)
     if seed is not None:
         report["seed"] = seed
     print(json.dumps(report, indent=2, sort_keys=True))

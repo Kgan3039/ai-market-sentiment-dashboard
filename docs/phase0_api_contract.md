@@ -141,8 +141,22 @@ real Phase 0 persistence, story/theme reconciliation and summary-artifact
 paths without network or provider calls. HTTP mode measures the same request
 mix against the private host.
 
+The benchmark does not treat HTTP 200 as success by itself. Before timing, it
+validates the ticker list, all five ticker theme responses and status response
+through the API's Pydantic models, checks the exact ordered ticker universe,
+response-ticker identity, stage-run presence/uniqueness, shared top-level
+`data_as_of`, and agreement between `theme_count` and returned themes. Every
+warmup and measured response is validated again, so HTML login pages, malformed
+JSON, partial coverage and contract drift fail the run instead of producing a
+latency result.
+
+Remote JSON output never contains the supplied base URL, basic-auth username or
+password. The recorded command uses `<private-url>` and `<redacted-user>`
+placeholders; the password is accepted only through
+`PHASE0_BENCHMARK_PASSWORD` and is never serialized.
+
 The committed local result is
-`docs/benchmarks/phase0_api_local_2026-11-11.md`. It covers 600 measured
+`docs/benchmarks/phase0_api_local_2026-11-17.md`. It covers 600 measured
 requests against 4,500 stories and passes the 300 ms p95 target for every
 endpoint group. This is local evidence, not the required private-host result.
 
