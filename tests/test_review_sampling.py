@@ -409,10 +409,7 @@ def eligible_world(monkeypatch):
     monkeypatch.setattr(
         review,
         "classify_generation_binding",
-        lambda population: (
-            review.GENERATION_BINDING_VERIFIED,
-            population.stories.signature,
-        ),
+        lambda evidence: (review.GENERATION_BINDING_VERIFIED, None),
     )
 
 
@@ -675,7 +672,7 @@ def test_manifest_captures_the_full_review_context_and_binds_it(day_db, tmp_path
     csv_path, manifest_path = write_round(population, tmp_path, size=8)
     assert manifest_path == manifest_path_for(csv_path)
     manifest = read_manifest(manifest_path)
-    assert manifest["schema"] == "a4a-review-sample/3"
+    assert manifest["schema"] == "a4a-review-sample/4"
     assert manifest["gate"] == "G1"
     assert manifest["origin"]["status"] == "unverified"
     assert manifest["operator_attestation"] is None
@@ -2209,3 +2206,29 @@ def test_safe_versions_and_safe_mixed_versions_are_unaffected_by_the_reservation
         population_of(day_db)
     assert population_of(day_db, pipeline_version="v1").tickers == ("NVDA",)
     assert population_of(day_db, pipeline_version="v2").tickers == ("AMD",)
+
+
+def test_a_reauthored_manifest_cannot_claim_a_verified_build(day_db, tmp_path):
+    csv_path, manifest_path = write_round(population_of(day_db), tmp_path, size=8)
+
+    def claim_verified(payload):
+        [theme_set] = payload["snapshot"]["theme_sets"]
+        theme_set["generation_binding"] = review.GENERATION_BINDING_VERIFIED
+        theme_set["theme_build_story_generation_signature"] = theme_set[
+            "story_generation_signature_current"
+        ]
+
+    reauthor(manifest_path, csv_path, claim_verified)
+    with pytest.raises(ReviewSamplingError, match="binding does not follow"):
+        read_manifest(manifest_path)
+
+
+def test_legacy_manifest_remains_readable_without_build_evidence(day_db, tmp_path):
+    csv_path, manifest_path = write_round(population_of(day_db), tmp_path, size=8)
+    reauthor(
+        manifest_path,
+        csv_path,
+        lambda payload: payload.update(schema="a4a-review-sample/3"),
+    )
+    [theme_set] = read_manifest(manifest_path)["snapshot"]["theme_sets"]
+    assert theme_set["generation_binding"] == review.GENERATION_BINDING_UNVERIFIED

@@ -66,6 +66,7 @@ from nlp.eval.trust import (
     MetricsPurpose,
     TrustContract,
 )
+from phase0.provenance import verify_theme_build
 from phase0.redaction import contains_credential, redact_text
 from phase0.rss import STAGE_FETCH as RSS_FETCH_STAGE
 from phase0.rss import STAGE_INGEST as RSS_INGEST_STAGE
@@ -75,7 +76,8 @@ from phase0.yahoo import STAGE as YAHOO_FETCH_STAGE
 
 #: Bumped when the manifest's shape changes, so a committed sample can
 #: always be read by the code that claims to understand it.
-MANIFEST_SCHEMA = "a4a-review-sample/3"
+MANIFEST_SCHEMA = "a4a-review-sample/4"
+LEGACY_MANIFEST_SCHEMA = "a4a-review-sample/3"
 SHEET_KIND = "theme_assignment"
 GATE = "G1"
 
@@ -528,21 +530,21 @@ class ThemeSetProvenance:
     model_revision: str | None
     embedding_dimension: int | None
     updated_at: str | None
-    #: The story generation the partition holds *now*.  Reported as current
-    #: because that is all it is: nothing persisted says which generation
-    #: the set was built over.
+    #: Current and build-time signatures are captured independently.
     story_generation_signature_current: str
-    #: The generation the set was built over.  ``None`` for a database set,
-    #: because persistence does not keep it; the fixture's own digest for a
-    #: set clustered in-process.
+    #: Populated for a verified persisted build or a fixture built in process.
     theme_build_story_generation_signature: str | None
     generation_binding: str
     theme_count: int
     other_coverage_count: int
     excluded_count: int
+    theme_build: Mapping[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        result = dataclasses.asdict(self)
+        if self.theme_build is None:
+            del result["theme_build"]
+        return result
 
 
 def selection_digest(
@@ -627,19 +629,82 @@ class Population:
         return counts
 
 
-def classify_generation_binding(population: Any) -> tuple[str, str | None]:
-    """Whether a persisted theme set is known to be built over its stories.
+def _carries_credential(value: Any) -> bool:
+    if isinstance(value, str):
+        return contains_credential(value)
+    if isinstance(value, Mapping):
+        return any(_carries_credential(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_carries_credential(v) for v in value)
+    return False
 
-    Returns ``(binding, build_signature)``: ``(unverified, None)`` for
-    every database set, deliberately.  Persistence now keeps the build-time
-    signature (A4c), but the A4a manifest does not record the facts that
-    would let its scorer re-derive a verdict offline, and a status string
-    alone is not evidence.  Reading ``PersistedThemeSet.build_*`` here is
-    the A4a manifest upgrade, a reviewed change of its own; G2's
-    derivation is :func:`nlp.eval.faithfulness.reviewed_bindings`.
+
+def _theme_build_facts(population: Any) -> dict[str, Any] | None:
+    """The theme set's build binding and what verifying it needs, as plain data.
+
+    ``current_story_signature`` was read in the same snapshot as the
+    binding, so comparing the two offline is comparing one moment.
     """
 
+    theme_set = population.theme_set
+    if theme_set is None:
+        return None
+    return {
+        "theme_set_id": theme_set.theme_set_id,
+        "ticker": population.ticker,
+        "trading_day": population.trading_day,
+        "pipeline_version": population.pipeline_version,
+        "build_run_id": theme_set.build_run_id,
+        "build_story_signature": theme_set.build_story_signature,
+        "build_story_signature_version": theme_set.build_story_signature_version,
+        "current_story_signature": population.stories.signature,
+        "run": (
+            theme_set.build_run.as_facts() if theme_set.build_run is not None else None
+        ),
+        "themes": [
+            {
+                "theme_id": theme.theme_id,
+                "fingerprint": theme.fingerprint,
+                "story_ids": list(theme.story_ids),
+                "member_keys": list(theme.member_keys),
+            }
+            for theme in sorted(
+                population.themes, key=lambda t: (t.salience_rank, t.theme_id)
+            )
+        ],
+    }
+
+
+def classify_generation_binding(
+    evidence: Mapping[str, Any] | None,
+) -> tuple[str, str | None]:
+    """Recompute a binding verdict from the recorded build evidence."""
+
+    if evidence is not None and verify_theme_build(evidence) is None:
+        return GENERATION_BINDING_VERIFIED, evidence["build_story_signature"]
     return GENERATION_BINDING_UNVERIFIED, None
+
+
+def _recorded_generation_binding(
+    theme_set: Mapping[str, Any],
+) -> tuple[str, str | None]:
+    evidence = theme_set.get("theme_build")
+    if not isinstance(evidence, Mapping) or any(
+        evidence.get(key) != theme_set.get(key)
+        for key in ("ticker", "trading_day", "pipeline_version")
+    ):
+        return classify_generation_binding(None)
+    themes = evidence.get("themes")
+    if (
+        not isinstance(themes, list)
+        or len(themes) != theme_set.get("theme_count")
+        or str(evidence.get("theme_set_id")) != theme_set.get("theme_set_id")
+        or evidence.get("current_story_signature")
+        != theme_set.get("story_generation_signature_current")
+        or _carries_credential(evidence)
+    ):
+        return classify_generation_binding(None)
+    return classify_generation_binding(evidence)
 
 
 def _partition_rows(population: Any) -> tuple[list[AssignmentRow], ThemeSetProvenance]:
@@ -736,7 +801,12 @@ def _partition_rows(population: Any) -> tuple[list[AssignmentRow], ThemeSetProve
                 sibling_story_titles="",
             )
         )
-    binding, build_signature = classify_generation_binding(population)
+    theme_build = _theme_build_facts(population)
+    if theme_build and (
+        _carries_credential(theme_build) or not theme_build["build_run_id"]
+    ):
+        theme_build = None
+    binding, build_signature = classify_generation_binding(theme_build)
     provenance = ThemeSetProvenance(
         theme_set_id=set_id,
         ticker=ticker,
@@ -755,6 +825,7 @@ def _partition_rows(population: Any) -> tuple[list[AssignmentRow], ThemeSetProve
         theme_count=len(population.themes),
         other_coverage_count=len(population.other_coverage),
         excluded_count=len(population.excluded),
+        theme_build=theme_build,
     )
     return rows, provenance
 
@@ -1574,7 +1645,10 @@ def read_manifest(path: str | Path) -> dict[str, Any]:
         payload = json.loads(location.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ReviewSamplingError(f"{location}: cannot read manifest: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("schema") != MANIFEST_SCHEMA:
+    if not isinstance(payload, dict) or payload.get("schema") not in (
+        MANIFEST_SCHEMA,
+        LEGACY_MANIFEST_SCHEMA,
+    ):
         raise ReviewSamplingError(
             f"{location}: not a {MANIFEST_SCHEMA} manifest "
             f"(schema={payload.get('schema') if isinstance(payload, dict) else None!r})"
@@ -1675,6 +1749,20 @@ def _verify_selection(payload: Mapping[str, Any], location: Path) -> None:
             f"{location}: selection.theme_set_ids and the snapshot's theme sets differ"
         )
     for provenance in snapshot["theme_sets"]:
+        if payload["schema"] == LEGACY_MANIFEST_SCHEMA and "theme_build" in provenance:
+            raise ReviewSamplingError(
+                f"{location}: a legacy manifest cannot carry theme-build evidence"
+            )
+        if payload["source"]["mode"] == SOURCE_PERSISTED:
+            binding, signature = _recorded_generation_binding(provenance)
+            if (
+                provenance.get("generation_binding") != binding
+                or provenance.get("theme_build_story_generation_signature") != signature
+            ):
+                raise ReviewSamplingError(
+                    f"{location}: theme-set binding does not follow "
+                    "from its build evidence"
+                )
         if (
             provenance.get("ticker") not in tickers
             or provenance.get("trading_day") not in days
@@ -2546,15 +2634,17 @@ def score_gate(
         blockers.append(f"origin is {origin.value}: {origin_detail}")
     bindings = sorted(
         {
-            str(provenance.get("generation_binding"))
+            _recorded_generation_binding(provenance)[0]
+            if result.manifest["source"]["mode"] == SOURCE_PERSISTED
+            else GENERATION_BINDING_IN_PROCESS
             for result in rounds
             for provenance in result.manifest["snapshot"]["theme_sets"]
         }
     )
     if bindings != [GENERATION_BINDING_VERIFIED]:
         blockers.append(
-            f"theme-set build provenance is {bindings}: an A4a manifest records "
-            "no theme-build facts, so the current generation's signature proves "
+            f"theme-set build provenance is {bindings}: without a verified build, "
+            "the current generation's signature proves "
             "nothing about the build"
         )
     if not ratified:
