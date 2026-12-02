@@ -2356,3 +2356,31 @@ def test_closed_connections_leave_no_grant_behind(repository):
             signature="0" * 64,
         )
     assert len(_GRANTS) == before
+
+
+def test_g1_manifest_rechecks_the_persisted_theme_build(repository, tmp_path):
+    _bound_partition(repository)
+
+    def sample(name):
+        population = review.load_persisted_population(
+            tmp_path / "phase0.db", trading_days=[D1]
+        )
+        draw = review.sample_assignments(population, seed="build-test", size=1)
+        path = tmp_path / f"{name}.csv"
+        manifest = review.build_manifest(draw, csv_name=path.name)
+        _, saved = review.write_sample(draw, path, manifest=manifest)
+        [theme_set] = review.read_manifest(saved)["snapshot"]["theme_sets"]
+        return theme_set
+
+    before = sample("current")
+    assert before["generation_binding"] == review.GENERATION_BINDING_VERIFIED
+    direct_sql(
+        repository,
+        "UPDATE stories SET canonical_title = canonical_title || ' (changed)'",
+    )
+    after = sample("stale")
+    assert after["generation_binding"] == review.GENERATION_BINDING_UNVERIFIED
+    assert (
+        after["theme_build"]["build_story_signature"]
+        != after["story_generation_signature_current"]
+    )

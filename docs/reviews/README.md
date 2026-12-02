@@ -48,30 +48,15 @@ output:
 | `provenance_identifier_credential` | a provenance identifier carries credential-like text (field named, value withheld) |
 | `no_story_output` | a requested ticker holds nothing on that day |
 
-### The build binding is unknown, and said so
+### Verifying the theme build
 
-Since A4c persistence keeps the build-time signature
-(`theme_sets.build_story_signature`, see
-[the pipeline doc](../PHASE0_DATA_PIPELINE.md#production-provenance-a4c)),
-but the G1 manifest does not record the facts that would let its scorer
-re-derive a verdict offline, and a status string is not evidence. So each
-G1 theme set's provenance still carries three fields:
-
-| field | value for a database set |
-|---|---|
-| `story_generation_signature_current` | the generation the partition holds *now* |
-| `theme_build_story_generation_signature` | `null` — unavailable |
-| `generation_binding` | `unverified` |
-
-The current signature is reported as current and proves nothing about the
-build: stories mutated in place with the same ids, stages and memberships
-change the current signature and nothing else, and the set is still not
-claimed to have been built over them. A generation-unverified set may be
-sampled for development review, but `unverified` is a release blocker on its
-own, independent of origin and protocol. G1 produces `verified` only once
-its manifest is upgraded to carry the A4c facts, as G2's `/2` does. A
-fixture set is clustered
-in-process, so its binding is `in_process` (build and current are one act).
+G1 manifests using `a4a-review-sample/4` record available theme-build evidence
+from the same snapshot as the current story generation. On read, it checks the logged theme build, theme
+fingerprints, and the match between the stored build signature and current
+story-generation signature. Older manifests and builds without evidence
+remain `unverified`. A verified build establishes the generation binding.
+Production ingestion origin and protocol ratification are separate release
+requirements. Fixture builds remain `in_process`.
 
 ### Provenance identifiers are refused, not rewritten
 
