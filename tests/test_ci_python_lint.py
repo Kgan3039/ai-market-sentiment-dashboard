@@ -247,7 +247,12 @@ def test_checkouts_do_not_persist_credentials(workflow):
 
 
 def test_expected_jobs_and_runtimes(workflow):
-    assert set(workflow["jobs"]) == {"python-tests", "python-lint", "frontend"}
+    assert set(workflow["jobs"]) == {
+        "python-tests",
+        "python-lint",
+        "frontend",
+        "browser",
+    }
     assert workflow["env"]["PYTHON_VERSION"] == "3.11"
     assert workflow["env"]["NODE_VERSION"] == "22"
     for job in workflow["jobs"].values():
@@ -336,6 +341,24 @@ def test_lint_job_uses_the_scope_tool_with_pinned_versions(workflow):
         re.MULTILINE,
     )
     assert sorted(pins) == ["black", "flake8"]
+
+
+def test_browser_job_builds_and_uploads_diagnostics_only_on_failure(workflow):
+    job = workflow["jobs"]["browser"]
+    commands = steps_text(job)
+    assert commands.index("npm ci") < commands.index("playwright install")
+    assert commands.index("npm run build") < commands.index("npm run test:e2e")
+    [upload] = [
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    ]
+    assert upload["if"] == "${{ failure() }}"
+    assert upload["with"]["path"].splitlines() == [
+        "frontend/test-results/",
+        "frontend/.browser-qa/*.log",
+    ]
+    assert upload["with"]["include-hidden-files"] is True
 
 
 def test_frontend_job_runs_ci_lint_test_build_in_order(workflow):
