@@ -64,8 +64,7 @@ rotated across all five supported tickers. Total measured requests: 600.
 | `GET /api/v1/tickers/{ticker}/themes` | 21.167 ms | 25.842 ms | 35.265 ms | < 300 ms |
 | `GET /api/v1/meta/status` | 2.839 ms | 3.526 ms | 6.041 ms | < 300 ms |
 
-All three endpoint groups passed locally. Re-run the tool with `--base-url`
-against the private host and attach that JSON report to B1 once #76 exists.
-Remote JSON reports omit the private base URL and redact the basic-auth user in
-the recorded command; the password is read only from the environment and is
-never serialized.
+All three endpoint groups passed locally. This historical run predates the
+populated-coverage and host preflight gates. For private-host acceptance once
+#76 exists, follow the deployment handoff and supply `--sqlite-preflight` with
+`--base-url`. Attach only the sanitized benchmark JSON to B1.

@@ -150,12 +150,27 @@ warmup and measured response is validated again, so HTML login pages, malformed
 JSON, partial coverage and contract drift fail the run instead of producing a
 latency result.
 
-Remote JSON output never contains the supplied base URL, basic-auth username or
-password. The recorded command uses `<private-url>` and `<redacted-user>`
-placeholders; the password is accepted only through
-`PHASE0_BENCHMARK_PASSWORD` and is never serialized.
+The acceptance workload must include at least one story-backed theme with a
+current cited summary. Individual tickers can be quiet or have only Other
+Coverage; a wholly empty or degraded-only workload is not representative. The
+latest status for each of `stories`, `themes`, and `summaries` must show a
+completed `success` or `degraded` run with valid timestamps. HTTP mode also
+requires a completed `fetch_yahoo` or `ingest_rss` run; synthetic local seeding
+does not run fetchers.
 
-The committed local result is
+HTTP mode requires `--sqlite-preflight` from the running deployment's actual
+API environment. A passing infrastructure preflight must select SQLite and
+show a completed run. The benchmark matches its persisted `data_as_of` and
+per-ticker date, theme, current-summary, and Other Coverage counts against
+HTTP. The preflight is private input, not part of the public report.
+
+Public JSON is limited to benchmark measurements, validation counts, selected
+runtime metadata, non-sensitive seed settings, and a command template with
+placeholders. It does not include the base URL, auth identity, password, local
+paths, or pipeline version. Keep raw preflight output, full commands, stderr,
+tracebacks, and private host paths out of public evidence.
+
+The prior local result (before the populated-coverage and host preflight gates) is
 `docs/benchmarks/phase0_api_local_2026-11-17.md`. It covers 600 measured
 requests against 4,500 stories and passes the 300 ms p95 target for every
 endpoint group. This is local evidence, not the required private-host result.

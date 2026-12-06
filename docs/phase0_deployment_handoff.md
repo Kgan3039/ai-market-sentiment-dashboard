@@ -209,13 +209,24 @@ sudo install -d -o <writer> -g <readers> -m 2750 /var/lib/ticker-narratives
 17. Confirm `/api/v1/meta/status` `data_as_of` advanced without an API
     restart.
 18. Verify the frontend through nginx.
-19. Run the host benchmark and attach its JSON output to B1:
+19. After SQLite is enabled and the API restarted, rerun the preflight as
+    the API user with the **running service's actual environment**, including
+    `PHASE0_NARRATIVE_SOURCE=sqlite`. Save its successful stdout JSON to a
+    private file outside the repository. Use evidence from this deployment,
+    not a pre-switch check or a different database. Pass the file to the
+    benchmark and attach only the benchmark's sanitized stdout JSON to B1:
     `python tools/phase0_api_benchmark.py --base-url <private-url>
-    --requests 200 --warmup 10`. If nginx basic auth is enabled, also pass
+    --sqlite-preflight <private-preflight> --requests 200 --warmup 10`.
+    If a pipeline update changes the snapshot between preflight and the
+    benchmark's contract checks, regenerate the evidence and rerun. If nginx
+    basic auth is enabled, also pass
     `--basic-auth-user <user>` with the password in
-    `PHASE0_BENCHMARK_PASSWORD`. The generated JSON deliberately omits the
-    private URL and auth identity; attach that report, not shell history or
-    environment output containing deployment details.
+    `PHASE0_BENCHMARK_PASSWORD`.
+
+    Keep the raw preflight, full commands (including shell history), stderr,
+    tracebacks, environment dumps, and private host paths out of GitHub and
+    all public evidence. Publish only the benchmark's allowlisted JSON and
+    non-sensitive aggregates such as row counts and hardware/runtime details.
 
 ### Rollback
 
@@ -258,7 +269,7 @@ materially.
 
 ### Host smoke checklist (must pass before claiming production SQLite serving)
 
-Record the output of each step on the B4 issue.
+Record sanitized outcomes on the B4 issue. Keep raw diagnostics private.
 
 - [ ] `python -V` and `python -c "import sqlite3; print(sqlite3.sqlite_version)"`
       from the deployed virtualenv.
@@ -287,7 +298,8 @@ Record the output of each step on the B4 issue.
       `/test` and the three narrative routes, with no sentiment, prediction,
       market or dashboard routes.
 - [ ] `tools/phase0_api_benchmark.py --base-url <private-url> --requests 200
-      --warmup 10` passes its seven-request contract preflight and reports p95
+      --sqlite-preflight <private-preflight> --warmup 10` matches the SQLite
+      host preflight, passes its seven-request contract checks, and reports p95
       below 300 ms for tickers, themes and status; record the live database row
       counts and non-sensitive host hardware details beside the sanitized
       report.

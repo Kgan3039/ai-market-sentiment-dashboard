@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -67,6 +68,16 @@ DEFAULT_OTHER_STORIES = 6
 DEFAULT_REQUESTS = 200
 DEFAULT_WARMUP = 10
 DEFAULT_MAX_P95_MS = 300.0
+REQUIRED_STAGES = ("stories", "themes", "summaries")
+INGEST_STAGES = ("fetch_yahoo", "ingest_rss")
+COMPLETED_STATUSES = {"success", "degraded"}
+SQLITE_PREFLIGHT_CHECKS = {
+    "schema_version",
+    "reader_can_query",
+    "sqlite_journal_mode_wal",
+    "write_refused",
+    "no_files_created",
+}
 OUTLETS = ("Reuters", "Bloomberg", "CNBC", "MarketWatch", "TechWire")
 ID_LINE_RE = re.compile(r"- id: (\S+)")
 
@@ -379,7 +390,6 @@ def build_representative_database(
         "stories_per_theme": stories_per_theme,
         "other_stories_per_ticker_day": other_stories,
         "latest_day": latest_day,
-        "pipeline_version": pipeline_version,
     }
 
 
@@ -455,8 +465,8 @@ def _validate_contract_payload(path: str, payload: Any) -> BaseModel:
 def _validate_response(response: Any, path: str) -> BaseModel:
     if response.status_code != 200:
         raise RuntimeError(f"{path} returned HTTP {response.status_code}")
-    content_type = response.headers.get("content-type", "").lower()
-    if "application/json" not in content_type:
+    content_type = response.headers.get("content-type", "").split(";", 1)[0]
+    if content_type.strip().lower() != "application/json":
         raise RuntimeError(f"{path} returned HTTP 200 without JSON content")
     try:
         payload = response.json()
@@ -469,7 +479,63 @@ def _validated_response(get: Callable[[str], Any], path: str) -> BaseModel:
     return _validate_response(get(path), path)
 
 
-def _validate_endpoint_set(get: Callable[[str], Any]) -> dict[str, Any]:
+def _read_sqlite_preflight(path: Path) -> dict[str, Any]:
+    """Read private host evidence. Never embed this document in a report."""
+    try:
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        configuration = evidence["configuration"]
+        availability = evidence["availability"]
+        checks = evidence["infrastructure"]
+        ready = (
+            evidence["infrastructure_ready"] is True
+            and evidence["failed_checks"] == []
+            and configuration["narrative_source_env"] == "sqlite"
+            and all(check["ok"] is True for check in checks)
+            and SQLITE_PREFLIGHT_CHECKS <= {check["check"] for check in checks}
+            and availability["completed_run"] is True
+            and availability["status_route"] == "ok"
+            and set(availability["tickers"]) == set(TICKER_UNIVERSE)
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        ready = False
+    if not ready:
+        raise RuntimeError(
+            "remote benchmark requires a successful SQLite host preflight"
+        )
+    return evidence
+
+
+def _validate_completed_stages(status: MetaStatusResponse, *, remote: bool) -> None:
+    completed = {
+        run.stage
+        for run in status.last_runs
+        if run.status in COMPLETED_STATUSES
+        and run.started_at.utcoffset() is not None
+        and run.completed_at is not None
+        and run.completed_at.utcoffset() is not None
+        and run.completed_at >= run.started_at
+    }
+    missing = set(REQUIRED_STAGES) - completed
+    if missing:
+        names = ", ".join(sorted(missing))
+        raise RuntimeError(f"benchmark is missing completed pipeline stages: {names}")
+    if remote and not completed.intersection(INGEST_STAGES):
+        raise RuntimeError("remote benchmark requires a completed ingestion stage")
+
+
+def _coverage_snapshot(themes: TickerThemesResponse) -> dict[str, Any]:
+    return {
+        "themes_route": "ok",
+        "date": themes.date.isoformat(),
+        "themes": len(themes.themes),
+        "current_summaries": sum(not theme.degraded for theme in themes.themes),
+        "other_coverage_stories": themes.other_coverage.story_count,
+    }
+
+
+def _validate_endpoint_set(
+    get: Callable[[str], Any], *, sqlite_preflight: dict[str, Any] | None = None
+) -> dict[str, Any]:
     paths = [path for group in _endpoint_groups().values() for path in group]
     payloads = {path: _validated_response(get, path) for path in paths}
     ticker_list = payloads["/api/v1/tickers"]
@@ -481,6 +547,8 @@ def _validate_endpoint_set(get: Callable[[str], Any]) -> dict[str, Any]:
         raise RuntimeError(
             "ticker-list and status data_as_of values must describe the same run"
         )
+    coverage = {}
+    covered = current_summaries = 0
     for item in ticker_list.tickers:
         path = f"/api/v1/tickers/{item.ticker}/themes"
         themes = payloads[path]
@@ -490,6 +558,32 @@ def _validate_endpoint_set(get: Callable[[str], Any]) -> dict[str, Any]:
                 f"{item.ticker} theme_count is {item.theme_count}, but its themes "
                 f"endpoint returned {len(themes.themes)} themes"
             )
+        if any(not theme.stories for theme in themes.themes):
+            raise RuntimeError(f"{item.ticker} returned a theme without member stories")
+        snapshot = _coverage_snapshot(themes)
+        coverage[item.ticker] = snapshot
+        covered += bool(themes.themes or themes.other_coverage.stories)
+        current_summaries += snapshot["current_summaries"]
+
+    if not current_summaries:
+        raise RuntimeError("benchmark requires populated coverage with a cited summary")
+
+    _validate_completed_stages(status, remote=sqlite_preflight is not None)
+    if sqlite_preflight is not None:
+        try:
+            as_of = datetime.fromisoformat(sqlite_preflight["freshness"]["data_as_of"])
+            snapshots = sqlite_preflight["availability"]["tickers"]
+            matches = as_of.utcoffset() is not None and as_of == status.data_as_of
+            for ticker, expected in coverage.items():
+                actual = snapshots[ticker]
+                matches = matches and all(
+                    type(actual[key]) is type(value) and actual[key] == value
+                    for key, value in expected.items()
+                )
+        except (KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            raise RuntimeError("HTTP responses do not match the SQLite host preflight")
 
     return {
         "passed": True,
@@ -497,6 +591,9 @@ def _validate_endpoint_set(get: Callable[[str], Any]) -> dict[str, Any]:
         "tickers": len(ticker_list.tickers),
         "theme_payloads": len(ticker_list.tickers),
         "status_stages": len(status.last_runs),
+        "tickers_with_coverage": covered,
+        "quiet_tickers": len(ticker_list.tickers) - covered,
+        "current_summaries": current_summaries,
     }
 
 
@@ -558,8 +655,11 @@ def _run_measurements(
     requests: int,
     warmup: int,
     max_p95_ms: float,
+    sqlite_preflight: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool, dict[str, Any]]:
-    contract_validation = _validate_endpoint_set(get)
+    if requests < len(TICKER_UNIVERSE):
+        raise ValueError("requests must cover all Phase 0 tickers")
+    contract_validation = _validate_endpoint_set(get, sqlite_preflight=sqlite_preflight)
     endpoints = {
         name: _measure(get, paths, requests=requests, warmup=warmup)
         for name, paths in _endpoint_groups().items()
@@ -615,9 +715,11 @@ def benchmark_remote(
     requests: int,
     warmup: int,
     max_p95_ms: float,
+    preflight_path: Path,
     basic_auth_user: str | None = None,
     basic_auth_password: str | None = None,
 ) -> dict[str, Any]:
+    evidence = _read_sqlite_preflight(preflight_path)
     auth = None
     if basic_auth_user:
         auth = (basic_auth_user, basic_auth_password or "")
@@ -627,6 +729,7 @@ def benchmark_remote(
             requests=requests,
             warmup=warmup,
             max_p95_ms=max_p95_ms,
+            sqlite_preflight=evidence,
         )
     return {
         "passed": passed,
@@ -635,6 +738,7 @@ def benchmark_remote(
             "kind": "remote_http",
             "base_url_redacted": True,
             "basic_auth": basic_auth_user is not None,
+            "sqlite_preflight_matched": True,
         },
         "dataset": {"note": "Record host SQLite metrics alongside this report."},
         "contract_validation": contract_validation,
@@ -650,6 +754,9 @@ def build_parser() -> argparse.ArgumentParser:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--database", type=Path)
     target.add_argument("--base-url")
+    parser.add_argument(
+        "--sqlite-preflight", type=Path, help="Private host preflight JSON"
+    )
     parser.add_argument("--pipeline-version", default=DEFAULT_VERSION)
     parser.add_argument("--requests", type=int, default=DEFAULT_REQUESTS)
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
@@ -667,11 +774,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _safe_command(args: argparse.Namespace) -> str:
-    command = [Path(sys.executable).name, "tools/phase0_api_benchmark.py"]
+    command = ["python", "tools/phase0_api_benchmark.py"]
     if args.database is not None:
         command.extend(["--database", "<sqlite-database>"])
     else:
-        command.extend(["--base-url", "<private-url>"])
+        command.extend(
+            ["--base-url", "<private-url>", "--sqlite-preflight", "<private-preflight>"]
+        )
     command.extend(
         [
             "--requests",
@@ -687,7 +796,7 @@ def _safe_command(args: argparse.Namespace) -> str:
             [
                 "--seed-representative",
                 "--end-date",
-                args.end_date,
+                date.fromisoformat(args.end_date).isoformat(),
                 "--days",
                 str(args.days),
                 "--themes",
@@ -703,19 +812,33 @@ def _safe_command(args: argparse.Namespace) -> str:
     return shlex.join(command)
 
 
+def _public_seed(seed: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "synthetic": True,
+        "tickers": int(seed["tickers"]),
+        "trading_days": int(seed["trading_days"]),
+        "themes_per_ticker_day": int(seed["themes_per_ticker_day"]),
+        "stories_per_theme": int(seed["stories_per_theme"]),
+        "other_stories_per_ticker_day": int(seed["other_stories_per_ticker_day"]),
+        "latest_day": date.fromisoformat(seed["latest_day"]).isoformat(),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.requests < 2:
-        parser.error("--requests must be at least 2")
+    if args.requests < len(TICKER_UNIVERSE):
+        parser.error(f"--requests must be at least {len(TICKER_UNIVERSE)}")
     if args.warmup < 0:
         parser.error("--warmup must not be negative")
-    if args.max_p95_ms <= 0:
-        parser.error("--max-p95-ms must be positive")
+    if not math.isfinite(args.max_p95_ms) or args.max_p95_ms <= 0:
+        parser.error("--max-p95-ms must be finite and positive")
     if args.seed_representative and args.database is None:
         parser.error("--seed-representative requires --database")
     if args.basic_auth_user and args.base_url is None:
         parser.error("--basic-auth-user requires --base-url")
+    if (args.base_url is None) != (args.sqlite_preflight is None):
+        parser.error("--base-url and --sqlite-preflight must be used together")
 
     seed = None
     if args.database is not None:
@@ -750,13 +873,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             requests=args.requests,
             warmup=args.warmup,
             max_p95_ms=args.max_p95_ms,
+            preflight_path=args.sqlite_preflight,
             basic_auth_user=args.basic_auth_user,
             basic_auth_password=password,
         )
 
     report["command"] = _safe_command(args)
     if seed is not None:
-        report["seed"] = seed
+        report["seed"] = _public_seed(seed)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["passed"] else 1
 

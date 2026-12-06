@@ -8,12 +8,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT))
 
 from tools import phase0_api_benchmark as benchmark  # noqa: E402
+from app.phase0.repository import FixtureNarrativeRepository  # noqa: E402
 
 NOW = "2026-10-30T20:00:00+00:00"
 
@@ -53,13 +55,14 @@ def status_payload():
         "is_stale": False,
         "last_runs": [
             {
-                "stage": "themes",
+                "stage": stage,
                 "status": "success",
                 "started_at": NOW,
                 "completed_at": NOW,
                 "duration_ms": 10,
                 "error_count": 0,
             }
+            for stage in ("fetch_yahoo", "stories", "themes", "summaries")
         ],
     }
 
@@ -70,11 +73,100 @@ def json_response(payload):
 
 def valid_remote_get(path):
     if path == "/api/v1/tickers":
-        return json_response(ticker_list_payload())
+        payload = ticker_list_payload()
+        payload["tickers"][0]["theme_count"] = 1
+        return json_response(payload)
     if path == "/api/v1/meta/status":
         return json_response(status_payload())
     ticker = path.split("/")[4]
-    return json_response(themes_payload(ticker))
+    story = {
+        "id": "story:1",
+        "headline": "Example coverage",
+        "outlet": "Example",
+        "url": "https://publisher.example/story",
+        "published_at": NOW,
+    }
+    theme = {
+        "id": "theme:1",
+        "label": "Example theme",
+        "rank": 1,
+        "stories": [story],
+        "citations": [story],
+        "story_count": 1,
+        "outlet_count": 1,
+        "degraded": False,
+        "sentences": [
+            {"text": text, "citation_ids": ["story:1"]}
+            for text in ("First sentence.", "Second sentence.")
+        ],
+    }
+    return json_response(
+        themes_payload(ticker, themes=[theme] if ticker == "TSLA" else [])
+    )
+
+
+@pytest.fixture
+def host_preflight(tmp_path):
+    return tmp_path / "private-preflight.json"
+
+
+def write_host_preflight(path, get=valid_remote_get, *, source="sqlite"):
+    status = get("/api/v1/meta/status").json()
+    tickers = {}
+    for ticker in benchmark.TICKER_UNIVERSE:
+        payload = get(f"/api/v1/tickers/{ticker}/themes").json()
+        tickers[ticker] = {
+            "themes_route": "ok",
+            "date": payload["date"],
+            "themes": len(payload["themes"]),
+            "current_summaries": sum(
+                not theme["degraded"] for theme in payload["themes"]
+            ),
+            "other_coverage_stories": payload["other_coverage"]["story_count"],
+        }
+    path.write_text(
+        json.dumps(
+            {
+                "configuration": {
+                    "narrative_source_env": source,
+                    "database": "/private/pilot/host.sqlite",
+                    "pipeline_version": "private-pipeline-version",
+                },
+                "infrastructure_ready": True,
+                "failed_checks": [],
+                "infrastructure": [
+                    {"check": key, "ok": True, "detail": "/private/pilot/host.sqlite"}
+                    for key in benchmark.SQLITE_PREFLIGHT_CHECKS
+                ],
+                "availability": {
+                    "completed_run": True,
+                    "status_route": "ok",
+                    "tickers": tickers,
+                },
+                "freshness": {"data_as_of": status["data_as_of"]},
+            }
+        )
+    )
+
+
+def mock_http(monkeypatch, get):
+    original = httpx.Client
+    transport = httpx.MockTransport(lambda req: get(req.url.path))
+    monkeypatch.setattr(
+        benchmark.httpx,
+        "Client",
+        lambda **kwargs: original(transport=transport, **kwargs),
+    )
+
+
+def run_remote(path):
+    return benchmark.benchmark_remote(
+        "https://pilot.secret.example",
+        preflight_path=path,
+        requests=5,
+        warmup=0,
+        max_p95_ms=300,
+    )
 
 
 def test_representative_database_and_all_endpoint_groups(tmp_path):
@@ -109,6 +201,9 @@ def test_representative_database_and_all_endpoint_groups(tmp_path):
         "tickers": 5,
         "theme_payloads": 5,
         "status_stages": 3,
+        "tickers_with_coverage": 5,
+        "quiet_tickers": 0,
+        "current_summaries": 10,
     }
     assert all(result["requests"] == 5 for result in report["endpoints"].values())
 
@@ -123,6 +218,14 @@ def test_representative_builder_refuses_to_replace_a_database(tmp_path):
 
 def test_cli_prints_machine_readable_evidence(tmp_path, capsys, monkeypatch):
     database = tmp_path / "cli.sqlite3"
+    original_seed = benchmark.build_representative_database
+
+    def seed_with_private_metadata(*args, **kwargs):
+        return {**original_seed(*args, **kwargs), "debug_detail": "private-seed-extra"}
+
+    monkeypatch.setattr(
+        benchmark, "build_representative_database", seed_with_private_metadata
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -131,6 +234,8 @@ def test_cli_prints_machine_readable_evidence(tmp_path, capsys, monkeypatch):
             "--database",
             str(database),
             "--seed-representative",
+            "--pipeline-version",
+            "private-seeded-version",
             "--days",
             "1",
             "--themes",
@@ -140,7 +245,7 @@ def test_cli_prints_machine_readable_evidence(tmp_path, capsys, monkeypatch):
             "--other-stories",
             "1",
             "--requests",
-            "2",
+            "5",
             "--warmup",
             "0",
         ],
@@ -154,6 +259,28 @@ def test_cli_prints_machine_readable_evidence(tmp_path, capsys, monkeypatch):
     assert payload["command"].startswith("python")
     assert str(database) not in payload["command"]
     assert "<sqlite-database>" in payload["command"]
+    assert payload["seed"] == {
+        "synthetic": True,
+        "tickers": 5,
+        "trading_days": 1,
+        "themes_per_ticker_day": 1,
+        "stories_per_theme": 1,
+        "other_stories_per_ticker_day": 1,
+        "latest_day": "2026-10-30",
+    }
+    assert "private-seeded-version" not in json.dumps(payload)
+    assert "private-seed-extra" not in json.dumps(payload)
+    assert str(database) not in json.dumps(payload)
+    assert set(payload) == {
+        "command",
+        "contract_validation",
+        "dataset",
+        "endpoints",
+        "environment",
+        "passed",
+        "seed",
+        "total_measured_requests",
+    }
 
 
 def test_measurement_rejects_html_returned_with_http_200():
@@ -209,48 +336,22 @@ def test_contract_preflight_rejects_theme_count_disagreement():
         benchmark._validate_endpoint_set(mismatched_get)
 
 
-def test_remote_report_and_command_redact_private_connection_data(monkeypatch, capsys):
-    private_url = "https://pilot.secret.example/internal"
+def test_remote_report_and_command_redact_private_connection_data(
+    monkeypatch, capsys, host_preflight
+):
+    private_url = "https://pilot.secret.example"
     username = "private-reviewer"
     password = "do-not-record-this"
-    monkeypatch.setattr(
-        benchmark,
-        "_run_measurements",
-        lambda *args, **kwargs: (
-            {},
-            True,
-            {"passed": True, "requests": 7},
-        ),
-    )
-    report = benchmark.benchmark_remote(
-        private_url,
-        requests=2,
-        warmup=0,
-        max_p95_ms=300,
-        basic_auth_user=username,
-        basic_auth_password=password,
-    )
-    serialized_report = json.dumps(report)
-    assert private_url not in serialized_report
-    assert username not in serialized_report
-    assert password not in serialized_report
-    assert report["target"] == {
-        "kind": "remote_http",
-        "base_url_redacted": True,
-        "basic_auth": True,
-    }
-
-    monkeypatch.setattr(
-        benchmark,
-        "benchmark_remote",
-        lambda *args, **kwargs: {"passed": True},
-    )
+    write_host_preflight(host_preflight)
+    mock_http(monkeypatch, valid_remote_get)
     monkeypatch.setenv("PHASE0_BENCHMARK_PASSWORD", password)
     argv = [
         "--base-url",
         private_url,
+        "--sqlite-preflight",
+        str(host_preflight),
         "--requests",
-        "2",
+        "5",
         "--warmup",
         "0",
         "--basic-auth-user",
@@ -258,8 +359,109 @@ def test_remote_report_and_command_redact_private_connection_data(monkeypatch, c
     ]
     assert benchmark.main(argv) == 0
     cli_report = capsys.readouterr().out
-    assert private_url not in cli_report
-    assert username not in cli_report
-    assert password not in cli_report
+    for secret in (
+        private_url,
+        username,
+        password,
+        str(host_preflight),
+        "/private/pilot/host.sqlite",
+        "private-pipeline-version",
+        "https://publisher.example/story",
+    ):
+        assert secret not in cli_report
     assert "<private-url>" in cli_report
     assert "<redacted-user>" in cli_report
+    report = json.loads(cli_report)
+    assert report["target"] == {
+        "kind": "remote_http",
+        "base_url_redacted": True,
+        "basic_auth": True,
+        "sqlite_preflight_matched": True,
+    }
+    assert report["contract_validation"]["quiet_tickers"] == 4
+    assert report["contract_validation"]["current_summaries"] == 1
+
+
+def test_remote_requires_private_preflight_file(host_preflight, capsys):
+    with pytest.raises(SystemExit):
+        benchmark.main(["--base-url", "https://pilot.secret.example"])
+    assert "--sqlite-preflight must be used together" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="successful SQLite host preflight"):
+        run_remote(host_preflight)
+    write_host_preflight(host_preflight, source="fixture")
+    with pytest.raises(RuntimeError, match="successful SQLite host preflight"):
+        run_remote(host_preflight)
+
+
+def test_remote_rejects_empty_deployment(monkeypatch, host_preflight):
+    def empty_get(path):
+        if path == "/api/v1/tickers":
+            return json_response(ticker_list_payload())
+        if path.endswith("/themes"):
+            return json_response(themes_payload(path.split("/")[4]))
+        return valid_remote_get(path)
+
+    write_host_preflight(host_preflight, empty_get)
+    mock_http(monkeypatch, empty_get)
+    with pytest.raises(RuntimeError, match="populated coverage"):
+        run_remote(host_preflight)
+
+
+def test_remote_rejects_actual_fixture_even_with_sqlite_preflight(
+    monkeypatch, host_preflight
+):
+    write_host_preflight(host_preflight)
+    app = benchmark.create_app(serving_profile="phase0")
+    app.dependency_overrides[
+        benchmark.phase0_routes.repository_dependency
+    ] = FixtureNarrativeRepository.from_default_fixture
+    with TestClient(app) as client:
+        # Rewrap to keep the mock transport's response/request lifecycle separate.
+        mock_http(monkeypatch, lambda path: json_response(client.get(path).json()))
+        with pytest.raises(RuntimeError, match="missing completed pipeline stages"):
+            run_remote(host_preflight)
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "running", "failed", "no_completion", "no_ingestion"]
+)
+def test_remote_rejects_incomplete_stage(monkeypatch, host_preflight, failure):
+    def partial_get(path):
+        if path != "/api/v1/meta/status":
+            return valid_remote_get(path)
+        payload = status_payload()
+        if failure == "missing":
+            payload["last_runs"].pop()
+        elif failure == "no_ingestion":
+            payload["last_runs"].pop(0)
+        elif failure == "no_completion":
+            payload["last_runs"][-1]["completed_at"] = None
+        else:
+            payload["last_runs"][-1]["status"] = failure
+        return json_response(payload)
+
+    write_host_preflight(host_preflight)
+    mock_http(monkeypatch, partial_get)
+    reason = (
+        "requires a completed ingestion stage"
+        if failure == "no_ingestion"
+        else "missing completed pipeline stages: summaries"
+    )
+    with pytest.raises(RuntimeError, match=reason):
+        run_remote(host_preflight)
+
+
+@pytest.mark.parametrize("mismatch", ["timestamp", "coverage"])
+def test_remote_rejects_mismatched_sqlite_preflight(
+    monkeypatch, host_preflight, mismatch
+):
+    write_host_preflight(host_preflight)
+    payload = json.loads(host_preflight.read_text())
+    if mismatch == "timestamp":
+        payload["freshness"]["data_as_of"] = "2020-01-02T00:00:00Z"
+    else:
+        payload["availability"]["tickers"]["TSLA"]["themes"] = 2
+    host_preflight.write_text(json.dumps(payload))
+    mock_http(monkeypatch, valid_remote_get)
+    with pytest.raises(RuntimeError, match="do not match the SQLite host preflight"):
+        run_remote(host_preflight)
