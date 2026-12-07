@@ -150,6 +150,13 @@ warmup and measured response is validated again, so HTML login pages, malformed
 JSON, partial coverage and contract drift fail the run instead of producing a
 latency result.
 
+Every warmup and timed response must also match the verified workload for its
+route: ticker counts and timestamps, each ticker's theme and Other Coverage
+payload, and the required stage runs. An unchanged quiet ticker is valid;
+clock-driven `is_stale` changes do not affect the comparison. Validation runs
+outside the latency timer. If the workload changes, rerun from a new preflight
+instead of reporting timings from mixed data.
+
 The acceptance workload must include at least one story-backed theme with a
 current cited summary. Individual tickers can be quiet or have only Other
 Coverage; a wholly empty or degraded-only workload is not representative. The
@@ -170,8 +177,8 @@ placeholders. It does not include the base URL, auth identity, password, local
 paths, or pipeline version. Keep raw preflight output, full commands, stderr,
 tracebacks, and private host paths out of public evidence.
 
-The prior local result (before the populated-coverage and host preflight gates) is
-`docs/benchmarks/phase0_api_local_2026-11-17.md`. It covers 600 measured
+The current local result is
+`docs/benchmarks/phase0_api_local_2026-12-07.md`. It covers 600 measured
 requests against 4,500 stories and passes the 300 ms p95 target for every
 endpoint group. This is local evidence, not the required private-host result.
 

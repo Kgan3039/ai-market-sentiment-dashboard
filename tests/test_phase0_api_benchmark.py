@@ -159,12 +159,12 @@ def mock_http(monkeypatch, get):
     )
 
 
-def run_remote(path):
+def run_remote(path, *, warmup=0):
     return benchmark.benchmark_remote(
         "https://pilot.secret.example",
         preflight_path=path,
         requests=5,
-        warmup=0,
+        warmup=warmup,
         max_p95_ms=300,
     )
 
@@ -297,6 +297,7 @@ def test_measurement_rejects_html_returned_with_http_200():
             ["/api/v1/tickers"],
             requests=2,
             warmup=0,
+            validate=benchmark._validate_response,
         )
 
 
@@ -314,6 +315,7 @@ def test_measurement_rejects_malformed_json_returned_with_http_200():
             ["/api/v1/tickers"],
             requests=2,
             warmup=0,
+            validate=benchmark._validate_response,
         )
 
 
@@ -465,3 +467,73 @@ def test_remote_rejects_mismatched_sqlite_preflight(
     mock_http(monkeypatch, valid_remote_get)
     with pytest.raises(RuntimeError, match="do not match the SQLite host preflight"):
         run_remote(host_preflight)
+
+
+@pytest.mark.parametrize("when", ["warmup", "timed"])
+@pytest.mark.parametrize(
+    "change", ["empty_themes", "zero_count", "failed_stage", "degraded"]
+)
+def test_remote_rejects_workload_drift(monkeypatch, host_preflight, when, change):
+    paths = {
+        "empty_themes": "/api/v1/tickers/TSLA/themes",
+        "zero_count": "/api/v1/tickers",
+        "failed_stage": "/api/v1/meta/status",
+        "degraded": "/api/v1/tickers/TSLA/themes",
+    }
+    write_host_preflight(host_preflight)
+    warmup = 1
+    target_calls = 0
+    drift_after = 1 if when == "warmup" else 1 + warmup
+
+    def drifting_get(path):
+        nonlocal target_calls
+        response = valid_remote_get(path)
+        if path != paths[change]:
+            return response
+        target_calls += 1
+        if target_calls <= drift_after:
+            return response
+        payload = response.json()
+        if change == "empty_themes":
+            payload["themes"] = []
+        elif change == "zero_count":
+            payload["tickers"][0]["theme_count"] = 0
+        elif change == "failed_stage":
+            payload["last_runs"][-1]["status"] = "failed"
+        else:
+            payload["themes"][0].update(degraded=True, sentences=[])
+        return json_response(payload)
+
+    mock_http(monkeypatch, drifting_get)
+    reason = (
+        "missing completed pipeline stages: summaries"
+        if change == "failed_stage"
+        else "workload changed after benchmark preflight"
+    )
+    with pytest.raises(RuntimeError, match=reason):
+        run_remote(host_preflight, warmup=warmup)
+    assert target_calls == drift_after + 1
+
+
+def test_remote_allows_quiet_tickers_and_clock_driven_staleness(
+    monkeypatch, host_preflight
+):
+    write_host_preflight(host_preflight)
+    checked = set()
+
+    def clock_changes(path):
+        payload = valid_remote_get(path).json()
+        if path not in checked:
+            checked.add(path)
+            return json_response(payload)
+        if path == "/api/v1/tickers":
+            for ticker in payload["tickers"]:
+                ticker["is_stale"] = True
+        elif path == "/api/v1/meta/status":
+            payload["is_stale"] = True
+        return json_response(payload)
+
+    mock_http(monkeypatch, clock_changes)
+    report = run_remote(host_preflight, warmup=5)
+    assert report["passed"]
+    assert report["contract_validation"]["quiet_tickers"] == 4

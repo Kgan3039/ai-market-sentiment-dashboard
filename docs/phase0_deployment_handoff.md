@@ -217,8 +217,8 @@ sudo install -d -o <writer> -g <readers> -m 2750 /var/lib/ticker-narratives
     benchmark and attach only the benchmark's sanitized stdout JSON to B1:
     `python tools/phase0_api_benchmark.py --base-url <private-url>
     --sqlite-preflight <private-preflight> --requests 200 --warmup 10`.
-    If a pipeline update changes the snapshot between preflight and the
-    benchmark's contract checks, regenerate the evidence and rerun. If nginx
+    If a pipeline update changes the verified workload during preflight,
+    warmup, or timing, regenerate the evidence and rerun. If nginx
     basic auth is enabled, also pass
     `--basic-auth-user <user>` with the password in
     `PHASE0_BENCHMARK_PASSWORD`.

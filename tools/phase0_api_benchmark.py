@@ -535,7 +535,7 @@ def _coverage_snapshot(themes: TickerThemesResponse) -> dict[str, Any]:
 
 def _validate_endpoint_set(
     get: Callable[[str], Any], *, sqlite_preflight: dict[str, Any] | None = None
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, BaseModel]]:
     paths = [path for group in _endpoint_groups().values() for path in group]
     payloads = {path: _validated_response(get, path) for path in paths}
     ticker_list = payloads["/api/v1/tickers"]
@@ -585,7 +585,7 @@ def _validate_endpoint_set(
         if not matches:
             raise RuntimeError("HTTP responses do not match the SQLite host preflight")
 
-    return {
+    report = {
         "passed": True,
         "requests": len(paths),
         "tickers": len(ticker_list.tickers),
@@ -595,6 +595,26 @@ def _validate_endpoint_set(
         "quiet_tickers": len(ticker_list.tickers) - covered,
         "current_summaries": current_summaries,
     }
+    return report, payloads
+
+
+def _workload_snapshot(payload: BaseModel, *, remote: bool) -> dict[str, Any]:
+    # Staleness is clock-dependent, even while the persisted workload is stable.
+    if isinstance(payload, TickerListResponse):
+        return payload.model_dump(exclude={"tickers": {"__all__": {"is_stale"}}})
+    if isinstance(payload, MetaStatusResponse):
+        stages = set(REQUIRED_STAGES)
+        if remote:
+            stages.update(INGEST_STAGES)
+        return {
+            "data_as_of": payload.data_as_of,
+            "last_runs": {
+                run.stage: run.model_dump()
+                for run in payload.last_runs
+                if run.stage in stages
+            },
+        }
+    return payload.model_dump()
 
 
 def _measure(
@@ -603,10 +623,12 @@ def _measure(
     *,
     requests: int,
     warmup: int,
+    validate: Callable[[Any, str], None],
 ) -> dict[str, Any]:
     path_list = list(paths)
     for index in range(warmup):
-        _validated_response(get, path_list[index % len(path_list)])
+        path = path_list[index % len(path_list)]
+        validate(get(path), path)
 
     latencies = []
     response_bytes = []
@@ -615,7 +637,7 @@ def _measure(
         started = perf_counter()
         response = get(path)
         elapsed_ms = (perf_counter() - started) * 1000
-        _validate_response(response, path)
+        validate(response, path)
         latencies.append(elapsed_ms)
         response_bytes.append(len(response.content))
 
@@ -659,9 +681,24 @@ def _run_measurements(
 ) -> tuple[dict[str, Any], bool, dict[str, Any]]:
     if requests < len(TICKER_UNIVERSE):
         raise ValueError("requests must cover all Phase 0 tickers")
-    contract_validation = _validate_endpoint_set(get, sqlite_preflight=sqlite_preflight)
+    contract_validation, payloads = _validate_endpoint_set(
+        get, sqlite_preflight=sqlite_preflight
+    )
+    remote = sqlite_preflight is not None
+    expected = {
+        path: _workload_snapshot(payload, remote=remote)
+        for path, payload in payloads.items()
+    }
+
+    def validate(response: Any, path: str) -> None:
+        payload = _validate_response(response, path)
+        if isinstance(payload, MetaStatusResponse):
+            _validate_completed_stages(payload, remote=remote)
+        if _workload_snapshot(payload, remote=remote) != expected[path]:
+            raise RuntimeError(f"{path} workload changed after benchmark preflight")
+
     endpoints = {
-        name: _measure(get, paths, requests=requests, warmup=warmup)
+        name: _measure(get, paths, requests=requests, warmup=warmup, validate=validate)
         for name, paths in _endpoint_groups().items()
     }
     for result in endpoints.values():
