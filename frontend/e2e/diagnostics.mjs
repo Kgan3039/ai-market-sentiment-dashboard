@@ -10,6 +10,7 @@ export const test = base.extend({
     const failures = []
     const held = new Map()
     const expected503 = new Set()
+    const tickerFaults = new Set()
     const expectedAbort = new Set()
     const sources = new Set()
     let intentional503s = 0
@@ -48,7 +49,13 @@ export const test = base.extend({
       log.push(`request: ${req.method()} ${req.url()}`)
       if (url.origin === baseURL || url.origin === unavailableURL) {
         const key = held.get(req.url())
-        if (key) return route.continue({ headers: { ...req.headers(), 'x-browser-qa-gate': key } })
+        const missingDb = tickerFaults.has(req.url())
+        if (key || missingDb) {
+          const headers = req.headers()
+          if (key) headers['x-browser-qa-gate'] = key
+          if (missingDb) headers['x-browser-qa-missing-db'] = '1'
+          return route.continue({ headers })
+        }
         return route.continue()
       }
       if (url.origin === 'https://fonts.googleapis.com' && url.pathname === '/css2' &&
@@ -88,6 +95,11 @@ export const test = base.extend({
           }
         },
         expectUnavailable(path) { expected503.add(new URL(path, unavailableURL).href) },
+        failTickerThemes(ticker) {
+          const url = new URL(`/api/v1/tickers/${ticker}/themes`, baseURL).href
+          tickerFaults.add(url)
+          expected503.add(url)
+        },
         allowOfflineSource(url) { sources.add(url) },
       })
     } finally {

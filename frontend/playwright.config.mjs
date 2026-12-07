@@ -6,6 +6,10 @@ const frontend = fileURLToPath(new URL('.', import.meta.url))
 const defaultPython = fileURLToPath(new URL('../.venv/bin/python', import.meta.url))
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'"
 const python = quote(env.PHASE0_E2E_PYTHON || defaultPython)
+const serverEnv = ['PATH', 'TMPDIR', 'LANG', 'LC_ALL']
+  .filter((name) => env[name] !== undefined)
+  .map((name) => `${name}=${quote(env[name])}`)
+  .join(' ')
 
 function port(name, fallback) {
   const value = Number(env[name] ?? fallback)
@@ -25,7 +29,7 @@ export const unavailableURL = `http://127.0.0.1:${unavailablePort}`
 function server(port, url, mode, extra = '') {
   return {
     cwd: frontend,
-    command: `${python} -B ../tests/serve_phase0_browser_qa.py --port ${port} --log .browser-qa/${mode}.log ${extra}`,
+    command: `exec /usr/bin/env -i ${serverEnv} ${python} -I -B ../tests/serve_phase0_browser_qa.py --port ${port} --log .browser-qa/${mode}.log ${extra}`,
     url,
     reuseExistingServer: false,
     timeout: 60_000,

@@ -26,10 +26,13 @@ cd frontend
 npm ci
 npx --no-install playwright install chromium
 # On Linux, use "playwright install --with-deps chromium" if needed.
-VITE_API_BASE_URL= npm run build
 npm run test:e2e
 # Optional: npm run test:e2e -- --project=mobile-375 --headed
 ```
+
+On macOS/Linux the local command always builds the current frontend first,
+with the API base reset to same-origin. CI builds once in a separate logged
+step, then invokes Playwright directly against that build.
 
 The default interpreter is the repository's `.venv/bin/python`; set
 `PHASE0_E2E_PYTHON` to use another. Ports 8318 and 8319 can be overridden
@@ -41,20 +44,33 @@ loopback origin per scenario. It seeds a temporary database through the
 repository and writes summary artifacts through the real lifecycle with a
 fake summary client. An HTTP assertion checks for the known persisted TSLA
 theme IDs and summary so a fixture-mode response fails readiness. A second
-instance uses a missing temporary DB to exercise real `503` responses.
+instance uses a missing temporary DB to exercise real `503` responses. The
+populated instance can also select a missing DB for one explicitly marked
+ticker-themes request; the bootstrap and other ticker requests stay healthy.
 Both use a fixed market-hours reader clock. The launcher bypasses the legacy
 prediction startup hook on current main; it does not exercise the pilot
 deployment or run any scheduled/provider stage.
 
-Package and browser downloads happen at setup. Runtime clears inherited
-backend settings/credentials, blocks Python outbound socket calls and native
-curl client requests, and
-blocks unexpected browser origins. The app's Google Fonts stylesheet gets
+Package and browser downloads happen at setup. The server starts with
+`env -i` and Python `-I -B`, ignoring inherited Python startup settings
+and the user site while using the selected interpreter's installed packages.
+The launcher also scrubs settings/credentials and blocks outbound Python
+socket calls and native curl requests. The browser blocks unexpected page
+requests. The app's Google Fonts stylesheet gets
 an empty offline stylesheet so screenshots use fallback fonts. Popup tests
 verify the exact citation/article destination and new-tab behavior using an
 offline document at the seeded `.example` URL. Neither exception replaces
 an API payload. Test-only gates pause real API responses; no sleeps or
-synthetic API responses drive loading or cancellation.
+synthetic API responses drive loading or cancellation. Chromium's observed
+abort proves cancellation on the client, not cancellation of work in Uvicorn.
+Browser-context routing covers page requests; it is not a network sandbox
+for Chromium's own background traffic.
+
+The pending TSLA-to-stale-AAPL freshness check quarantines only the exact
+known wrong-timestamp assertion tracked by
+[\#69](https://github.com/Kgan3039/ai-market-sentiment-dashboard/issues/69).
+Other assertion or diagnostic failures still fail, and an unexpected pass
+fails with a reminder to remove the quarantine and keep the assertion.
 
 On failure, open the GitHub Actions run, then download
 `phase0-browser-failure-<attempt>` from **Artifacts**. It can include
@@ -62,7 +78,10 @@ On failure, open the GitHub Actions run, then download
 `.browser-qa/` (FastAPI, Playwright and build logs). View a trace locally
 with `npx --no-install playwright show-trace path/to/trace.zip`. A failed
 build/server startup cannot have a browser trace; use its logs instead.
-The workflow uploads only on failure and retains artifacts for seven days.
+The workflow attempts uploads on failure or cancellation and retains
+artifacts for seven days. Upload errors do not replace the original failed
+test result. Artifacts are not guaranteed if GitHub forcibly terminates the
+runner or the job reaches its timeout.
 No generated artifacts are checked in. This is functional browser QA, not
 the #69 page-load benchmark or private-host acceptance.
 

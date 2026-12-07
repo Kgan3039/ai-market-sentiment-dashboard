@@ -211,10 +211,12 @@ jobs:
 
       - name: Run offline browser acceptance
         working-directory: frontend
-        run: npm run test:e2e 2>&1 | tee .browser-qa/playwright.log
+        timeout-minutes: 5
+        run: npx --no-install playwright test 2>&1 | tee .browser-qa/playwright.log
 
-      - name: Upload browser failure diagnostics
-        if: ${{ failure() }}
+      - name: Upload browser failure or cancellation diagnostics
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: phase0-browser-failure-${{ github.run_attempt }}
