@@ -52,7 +52,7 @@ test.beforeAll(async ({ request }) => {
   })
 })
 
-test('loads the built page, renders SQLite themes and opens the cited sources', async ({ page, qa }) => {
+test('loads the built page, renders SQLite themes and opens the cited sources', async ({ page, qa }, testInfo) => {
   const gate = qa.gate(themes('TSLA'))
   await page.goto('/')
   await gate.arrived()
@@ -99,6 +99,9 @@ test('loads the built page, renders SQLite themes and opens the cited sources', 
   await expect(cards.last().getByRole('link', { name: degraded.stories[0].headline })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Other coverage' })).toBeVisible()
   await expectNoHorizontalOverflow(page)
+  if (testInfo.project.name === 'desktop') {
+    expect(await page.title(), 'Intentional temporary #118 failure-artifact canary').toBe('Deliberately incorrect page title')
+  }
 })
 
 test('navigates all tickers and distinguishes Other-only, empty, stale and fresh', async ({ page }) => {
