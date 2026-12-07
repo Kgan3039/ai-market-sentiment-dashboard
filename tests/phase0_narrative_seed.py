@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import re
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,8 +30,6 @@ NOW = datetime(2026, 7, 23, 15, 0, tzinfo=timezone.utc)
 OUTLETS = ("Reuters", "Bloomberg", "CNBC")
 UNIVERSE = ["TSLA", "NVDA", "AMD", "AAPL", "META"]
 GENERATED_LABEL = "Coverage summary"
-_ITEMS = itertools.count(1)
-_RUNS = itertools.count(1)
 ID_LINE_RE = re.compile(r"- id: (\S+)")
 
 
@@ -50,6 +49,12 @@ class World:
     path: Path
     repository: Phase0Repository
     clock: Clock
+    item_numbers: Iterator[int] = dataclasses.field(
+        default_factory=lambda: itertools.count(1), init=False
+    )
+    run_numbers: Iterator[int] = dataclasses.field(
+        default_factory=lambda: itertools.count(1), init=False
+    )
 
 
 class Client:
@@ -89,9 +94,9 @@ class Seeded:
     story_ids: dict[str, list[int]]
 
 
-def _insert_item(repository, ticker, day, outlet, published_at):
-    index = next(_ITEMS)
-    [result] = repository.admin.insert_raw_items(
+def _insert_item(world, ticker, day, outlet, published_at):
+    index = next(world.item_numbers)
+    [result] = world.repository.admin.insert_raw_items(
         [
             {
                 "source": f"yahoo:{outlet}",
@@ -176,11 +181,11 @@ def seed(
         for title in titles:
             outlet = OUTLETS[sequence % len(OUTLETS)]
             stamp = published_at.get(title, f"{day}T10:{sequence:02d}:00+00:00")
-            item = _insert_item(repository, ticker, day, outlet, stamp)
+            item = _insert_item(world, ticker, day, outlet, stamp)
             records.append(_story(ticker, day, item, title, outlet, stage, stamp))
             sequence += 1
     with repository.stage_run(
-        run_id=f"seed-{next(_RUNS)}",
+        run_id=f"seed-{next(world.run_numbers)}",
         stage="stories",
         trading_day=day,
         pipeline_version=VERSION,
@@ -199,8 +204,10 @@ def seed(
     if not with_theme_set:
         return Seeded({}, {}, story_ids)
     items = {
-        row["id"]: [member["raw_item_id"] for member in _members(world, row["id"])]
-        for row in rows
+        by_title[record.canonical_title]: [
+            member.raw_item_id for member in record.members
+        ]
+        for record in records
     }
     theme_records = []
     for n, (label, _, rank) in enumerate(themes):
@@ -221,7 +228,7 @@ def seed(
     # Positions run opposite to story ids, so ordering by position is visible.
     other_ids = story_ids["other"]
     with repository.stage_run(
-        run_id=f"seed-{next(_RUNS)}",
+        run_id=f"seed-{next(world.run_numbers)}",
         stage="themes",
         trading_day=day,
         pipeline_version=VERSION,
@@ -277,7 +284,7 @@ def seed_m2_only(world, ticker="NVDA", day=DAY) -> Seeded:
         with_theme_set=False,
     )
     with world.repository.stage_run(
-        run_id=f"seed-{next(_RUNS)}",
+        run_id=f"seed-{next(world.run_numbers)}",
         stage="themes",
         trading_day=day,
         pipeline_version=VERSION,
@@ -294,21 +301,10 @@ def seed_m2_only(world, ticker="NVDA", day=DAY) -> Seeded:
     return seeded
 
 
-def _members(world, story_id):
-    with world.repository.admin.connect_writable() as connection:
-        return [
-            dict(row)
-            for row in connection.execute(
-                "SELECT * FROM story_members WHERE story_id = ? ORDER BY position",
-                (story_id,),
-            )
-        ]
-
-
 def summarize(world, theme_id, ticker="TSLA", day=DAY, client=None):
     client = client or Client()
     with world.repository.stage_run(
-        run_id=f"sum-{next(_RUNS)}",
+        run_id=f"sum-{next(world.run_numbers)}",
         stage="summaries",
         trading_day=day,
         pipeline_version=VERSION,

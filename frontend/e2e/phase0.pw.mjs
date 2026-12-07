@@ -155,6 +155,88 @@ test('cancels a pending ticker request and never replaces newer content', async 
   await expectNoHorizontalOverflow(page)
 })
 
+test('a ticker-only SQLite 503 hides prior coverage and allows a different ticker to recover', async ({ page, qa }) => {
+  const meta = ['/api/v1/tickers', '/api/v1/meta/status'].map(
+    (path) => page.waitForResponse((r) => new URL(r.url()).pathname === path),
+  )
+  await page.goto('/')
+  for (const response of await Promise.all(meta)) expect(response.status()).toBe(200)
+  const cards = page.getByRole('article')
+  await expect(cards).toHaveCount(2)
+  await expect(page.getByRole('heading', { name: 'Other coverage' })).toBeVisible()
+
+  qa.failTickerThemes('AAPL')
+  const gate = qa.gate(themes('AAPL'))
+  const failed = page.waitForResponse((r) => new URL(r.url()).pathname === themes('AAPL'))
+  await tickerButton(page, 'AAPL').click()
+  await gate.arrived()
+  await expect(tickerButton(page, 'AAPL')).toHaveClass(/\bactive\b/)
+  await expect(loading(page)).toBeVisible()
+  await expect(cards).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Other coverage' })).toHaveCount(0)
+  await gate.release()
+  const response = await failed
+  expect(response.status()).toBe(503)
+  expect(await response.json()).toEqual({ detail: 'Coverage is temporarily unavailable.' })
+
+  const error = page.getByText('Coverage is temporarily unavailable. Please try again shortly.')
+  await expect(error).toBeVisible()
+  await expect(loading(page)).toHaveCount(0)
+  await expect(cards).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Other coverage' })).toHaveCount(0)
+  await expect(page.getByText(/No current coverage/)).toHaveCount(0)
+  await expect(tickerButton(page, 'META')).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+
+  await choose(page, 'META')
+  await expect(error).toHaveCount(0)
+  await expect(cards).toHaveCount(1)
+  await cards.first().getByText('Stories (2)', { exact: true }).click()
+  await expect(cards.first().getByRole('link', { name: 'META 2026-07-23 t0 story 0' })).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+})
+
+test('a pending stale ticker must not show the previous ticker timestamp (#69)', async ({ page, qa }, testInfo) => {
+  await page.goto('/')
+  await expect(page.getByRole('article')).toHaveCount(2)
+  const stamp = page.locator('.data-stamp')
+  await expect(stamp).toHaveText('Data as of 14:30')
+  const gate = qa.gate(themes('AAPL'))
+  await tickerButton(page, 'AAPL').click()
+  await gate.arrived()
+  await expect(tickerButton(page, 'AAPL')).toHaveClass(/\bactive\b/)
+  await expect(loading(page)).toBeVisible()
+  await expect(page.getByRole('article')).toHaveCount(0)
+  // Capture both visible freshness surfaces atomically while AAPL is held.
+  const previousTimes = (await page.locator('.data-stamp:visible, .stale-banner:visible').allTextContents())
+    .map((text) => text.trim())
+    .filter((text) => text.includes('14:30'))
+  await gate.release()
+  await expect(page.getByRole('heading', { name: 'Services demand' })).toBeVisible()
+  await expect(stamp).toHaveText('Data as of 12:00')
+  await expect(stale(page)).toContainText('12:00')
+  await expectNoHorizontalOverflow(page)
+
+  // Strict, assertion-scoped xfail: do not exempt setup, SQLite, recovery,
+  // layout, or diagnostic failures. Remove this guard when #69 is fixed.
+  try {
+    expect(previousTimes, 'AAPL must not display the previous TSLA timestamp').toEqual([])
+  } catch (error) {
+    if (
+      previousTimes.length !== 2 ||
+      previousTimes[0] !== 'Data as of 14:30' ||
+      previousTimes[1] !== 'Data may be delayed. Last successful update: 14:30.'
+    ) throw error
+    testInfo.annotations.push({
+      type: 'expected failure',
+      description: '#69: TSLA timestamp leaks into both AAPL freshness surfaces while loading',
+    })
+    console.log('Expected failure (#69): pending AAPL displayed TSLA’s timestamp.')
+    return
+  }
+  throw new Error('Unexpected pass for #69: remove the xfail and keep the timestamp assertion.')
+})
+
 test('renders the unavailable state for a real SQLite 503, with no fixture fallback', async ({ page, qa }) => {
   const paths = ['/api/v1/tickers', '/api/v1/meta/status', themes('TSLA')]
   for (const path of paths) qa.expectUnavailable(path)

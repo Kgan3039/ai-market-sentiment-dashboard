@@ -343,17 +343,22 @@ def test_lint_job_uses_the_scope_tool_with_pinned_versions(workflow):
     assert sorted(pins) == ["black", "flake8"]
 
 
-def test_browser_job_builds_and_uploads_diagnostics_only_on_failure(workflow):
+def test_browser_job_builds_once_and_preserves_failure_diagnostics(workflow):
     job = workflow["jobs"]["browser"]
     commands = steps_text(job)
     assert commands.index("npm ci") < commands.index("playwright install")
-    assert commands.index("npm run build") < commands.index("npm run test:e2e")
+    assert commands.count("npm run build") == 1
+    assert commands.index("npm run build") < commands.index(
+        "npx --no-install playwright test"
+    )
     [upload] = [
         step
         for step in job["steps"]
         if step.get("uses", "").startswith("actions/upload-artifact@")
     ]
-    assert upload["if"] == "${{ failure() }}"
+    assert upload["if"] == "${{ failure() || cancelled() }}"
+    assert upload["continue-on-error"] is True
+    assert job["defaults"]["run"]["shell"] == "bash"  # pipefail with tee
     assert upload["with"]["path"].splitlines() == [
         "frontend/test-results/",
         "frontend/.browser-qa/*.log",

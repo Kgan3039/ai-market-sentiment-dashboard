@@ -8,7 +8,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:e2e": "playwright test",
+    "test:e2e": "VITE_API_BASE_URL= npm run build && playwright test",
     "preview": "vite preview"
   },
   "dependencies": {

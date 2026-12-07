@@ -45,9 +45,7 @@ from phase0_narrative_seed import (  # noqa: E402
     UNIVERSE,
     VERSION,
     World,
-    _RUNS,
     _insert_item,
-    _members,
     _story,
     seed,
     seed_m2_only,
@@ -741,7 +739,7 @@ def test_corrupt_database_is_unavailable(tmp_path, api):
 def _run(world, stage, *, status="success", ticker="TSLA", day=DAY, minutes=5):
     world.clock.advance(minutes)
     with world.repository.stage_run(
-        run_id=f"run-{next(_RUNS)}",
+        run_id=f"run-{next(world.run_numbers)}",
         stage=stage,
         trading_day=day,
         pipeline_version=VERSION,
@@ -1030,7 +1028,7 @@ def test_one_reference_instant_per_ticker_list(world):
 
 
 def _stories_records(world, ticker):
-    item = _insert_item(world.repository, ticker, DAY, "Reuters", None)
+    item = _insert_item(world, ticker, DAY, "Reuters", None)
     return [
         _story(
             ticker,
@@ -1218,10 +1216,13 @@ def test_empty_canonical_url_keeps_the_existing_member_url_selection(world, api)
 
     seeded = seed(world)
     story_id = seeded.story_ids["Beta"][0]
-    [member] = _members(world, story_id)
+    with world.repository.admin.connect_writable() as connection:
+        [(member_url,)] = connection.execute(
+            "SELECT canonical_url FROM story_members WHERE story_id = ?", (story_id,)
+        )
     raw_sql(world, "UPDATE stories SET canonical_url = '' WHERE id = ?", (story_id,))
     beta = themes_of(api(read_api(world)))["themes"][1]
-    assert beta["stories"][0]["url"] == member["canonical_url"]
+    assert beta["stories"][0]["url"] == member_url
 
 
 # -- P2-4: public theme ids are unique --------------------------------------

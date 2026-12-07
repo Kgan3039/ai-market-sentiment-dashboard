@@ -13,6 +13,8 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from fastapi import Request
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -87,7 +89,9 @@ def serve(port: int, unavailable: bool, scratch: Path) -> None:
     )
     os.chdir(scratch)
     sys.addaudithook(block_outbound)
-    sys.path[:0] = [str(ROOT / "backend"), str(ROOT)]
+    # -I excludes the script directory. Add only these checkout paths;
+    # keep the selected interpreter's installed dependencies available.
+    sys.path[:0] = [str(ROOT / "backend"), str(ROOT), str(ROOT / "tests")]
 
     import uvicorn
     from curl_cffi.requests import AsyncSession, Session
@@ -110,7 +114,25 @@ def serve(port: int, unavailable: bool, scratch: Path) -> None:
     repository = SqliteNarrativeRepository(
         database_path=db, pipeline_version=VERSION, now_provider=lambda: NOW
     )
-    app.dependency_overrides[repository_dependency] = lambda: repository
+    missing_repository = SqliteNarrativeRepository(
+        database_path=scratch / "missing.sqlite3",
+        pipeline_version=VERSION,
+        now_provider=lambda: NOW,
+    )
+
+    def select_repository(request: Request):
+        # Opt in per request. The real route and SQLite reader still own
+        # the error and serialization; no other browser request is affected.
+        ticker = request.path_params.get("ticker")
+        if (
+            ticker
+            and request.url.path == f"/api/v1/tickers/{ticker}/themes"
+            and request.headers.get("x-browser-qa-missing-db") == "1"
+        ):
+            return missing_repository
+        return repository
+
+    app.dependency_overrides[repository_dependency] = select_repository
     gates: dict[str, Gate] = {}
     app.add_middleware(HoldResponse, gates=gates)
 
