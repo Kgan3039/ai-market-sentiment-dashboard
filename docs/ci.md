@@ -10,8 +10,87 @@ to `main`. It is CI only: it deploys nothing, and there is no CD workflow.
 | `Python tests (3.11)` | CPU-only torch, the pinned requirements, an environment check, then `python -m pytest` over the test scope below | ~4 min of tests plus install (cold cache several minutes; torch is the bulk) |
 | `Python lint (Black + Flake8, maintained scope)` | `tools/ci_python_lint.py` with the pinned Black and Flake8 | < 1 min |
 | `Frontend (Node 22)` | `npm ci`, `npm run lint`, `npm test`, `npm run build` in `frontend/` | ~1 min |
+| `Phase 0 browser (Chromium)` | Builds the production frontend and runs Playwright against two loopback FastAPI/SQLite scenarios at desktop and 375px | Install + browser execution |
 
 Any failing install, test, lint or build step fails its job.
+
+## Phase 0 browser acceptance (#118)
+
+Playwright Test is pinned in the frontend lockfile. It supplies real Chromium,
+viewport projects, deterministic request synchronization, and downloadable
+traces without changing the existing Vitest suite. Use the repository's
+Python 3.11 environment with `backend/requirements.txt` installed and Node 22.
+
+```bash
+cd frontend
+npm ci
+npx --no-install playwright install chromium
+# On Linux, use "playwright install --with-deps chromium" if needed.
+npm run test:e2e
+# Optional: npm run test:e2e -- --project=mobile-375 --headed
+```
+
+On macOS/Linux the local command always builds the current frontend first,
+with the API base reset to same-origin. CI builds once in a separate logged
+step, then invokes Playwright directly against that build.
+
+The default interpreter is the repository's `.venv/bin/python`; set
+`PHASE0_E2E_PYTHON` to use another. Ports 8318 and 8319 can be overridden
+with `PHASE0_E2E_PORT` and `PHASE0_E2E_UNAVAILABLE_PORT`. The test runner
+doesn't reuse already-running servers.
+
+The launcher serves the built assets and the actual FastAPI routes on one
+loopback origin per scenario. It seeds a temporary database through the
+repository and writes summary artifacts through the real lifecycle with a
+fake summary client. An HTTP assertion checks for the known persisted TSLA
+theme IDs and summary so a fixture-mode response fails readiness. A second
+instance uses a missing temporary DB to exercise real `503` responses. The
+populated instance can also select a missing DB for one explicitly marked
+ticker-themes request; the bootstrap and other ticker requests stay healthy.
+Both use a fixed market-hours reader clock and the production
+`API_SERVING_PROFILE=phase0`, selected after scrubbing the environment and
+before importing the application. Uvicorn runs the normal ASGI lifespan;
+the profile itself excludes legacy routers and prediction prewarming.
+The browser suite checks `/openapi.json` exposes exactly `/test` and the
+three narrative endpoints. FastAPI's documentation UI, static assets, and
+test-only gates are not documented API operations. The harness does not
+exercise pilot deployment or run any scheduled/provider stage.
+
+Package and browser downloads happen at setup. The server starts with
+`env -i` and Python `-I -B`, ignoring inherited Python startup settings
+and the user site while using the selected interpreter's installed packages.
+The launcher also scrubs settings/credentials and blocks outbound Python
+socket calls and native curl requests. The browser blocks unexpected page
+requests. The app's Google Fonts stylesheet gets
+an empty offline stylesheet so screenshots use fallback fonts. Popup tests
+verify the exact citation/article destination and new-tab behavior using an
+offline document at the seeded `.example` URL. Neither exception replaces
+an API payload. Test-only gates pause real API responses; no sleeps or
+synthetic API responses drive loading or cancellation. Chromium's observed
+abort proves cancellation on the client, not cancellation of work in Uvicorn.
+Browser-context routing covers page requests; it is not a network sandbox
+for Chromium's own background traffic.
+
+The pending TSLA-to-stale-AAPL freshness check quarantines only the exact
+known wrong-timestamp assertion tracked by
+[\#69](https://github.com/Kgan3039/ai-market-sentiment-dashboard/issues/69).
+Other assertion or diagnostic failures still fail, and an unexpected pass
+fails with a reminder to remove the quarantine and keep the assertion.
+
+On failure, open the GitHub Actions run, then download
+`phase0-browser-failure-<attempt>` from **Artifacts**. It can include
+`test-results/` (trace ZIPs, screenshots, console/network attachments) and
+`.browser-qa/` (FastAPI, Playwright and build logs). View a trace locally
+with `npx --no-install playwright show-trace path/to/trace.zip`. A failed
+build/server startup cannot have a browser trace; use its logs instead.
+The workflow attempts uploads on failure or cancellation and retains
+artifacts for seven days. Upload errors do not replace the original failed
+test result. Artifacts are not guaranteed if GitHub forcibly terminates the
+runner or the job reaches its timeout.
+No generated artifacts are checked in. This is functional browser QA, not
+the #69 page-load benchmark or private-host acceptance.
+
+## Workflow concurrency
 
 **Concurrency.** GitHub allows at most one running and one pending run per
 concurrency group; a newer pending run replaces an older pending one, and

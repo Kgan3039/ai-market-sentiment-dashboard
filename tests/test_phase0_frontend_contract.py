@@ -26,7 +26,6 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -64,14 +63,6 @@ def _without_ambient_config() -> Iterator[None]:
 
 with _without_ambient_config():
     from test_phase0_narrative_sqlite_api import (  # noqa: F401  (fixtures by name)
-        DAY,
-        GENERATED_LABEL,
-        NOW,
-        UNIVERSE,
-        VERSION,
-        Clock,
-        Phase0Repository,
-        World,
         app,
         assert_contract,
         generation_forbidden,
@@ -79,9 +70,16 @@ with _without_ambient_config():
         network_forbidden,
         read_api,
         routes,
-        seed,
-        seed_m2_only,
-        summarize,
+    )
+    from phase0_narrative_seed import (
+        GENERATED_LABEL,
+        LONG_UNICODE_LABEL,
+        NOW,
+        STALE_AT,
+        UNIVERSE,
+        VERSION,
+        World,
+        seed_frontend_world,
     )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -98,14 +96,6 @@ REGENERATE = (
     "tests/test_phase0_frontend_contract.py"
 )
 
-#: A real-shaped M5 label: a canonical headline, Unicode, over 120 chars.
-LONG_UNICODE_LABEL = (
-    "Tesla’s Grünheide Gigafactory expansion — and Shanghai 上海 output "
-    "guidance — draw renewed analyst scrutiny across Europe and Asia this week"
-)
-#: AAPL's runs complete here: over an hour before NOW, inside the session.
-STALE_AT = datetime(2026, 7, 23, 12, 0, tzinfo=timezone.utc)
-
 
 @pytest.fixture(autouse=True)
 def isolated_environment(monkeypatch):
@@ -119,45 +109,6 @@ def isolated_environment(monkeypatch):
     for name in list(os.environ):
         if name.startswith(ISOLATED_PREFIXES):
             monkeypatch.delenv(name, raising=False)
-
-
-def _seed_world(path: Path) -> World:
-    clock = Clock()
-    repository = Phase0Repository(path, clock=clock)
-    repository.migrate()
-    world = World(path, repository, clock)
-
-    # AAPL first, at an old instant: its partition is stale while the
-    # global freshness anchor (the newest run, below) stays fresh.
-    fresh_at = clock.now
-    clock.now = STALE_AT
-    seed(world, "AAPL", themes=(("Services demand", 2, 1),))
-    clock.now = fresh_at
-
-    tsla = seed(
-        world,
-        "TSLA",
-        themes=(("Alpha", 3, 1), (LONG_UNICODE_LABEL, 2, 2)),
-        other=2,
-        excluded=1,
-    )
-    summarize(world, tsla.theme_ids["Alpha"], ticker="TSLA")
-
-    seed_m2_only(world, "NVDA")
-
-    meta = seed(
-        world,
-        "META",
-        themes=(("Gamma", 2, 1),),
-        other=2,
-        published_at={
-            f"META {DAY} t0 story 0": None,
-            f"META {DAY} other 0": None,
-        },
-    )
-    summarize(world, meta.theme_ids["Gamma"], ticker="META")
-    # AMD: nothing persisted.
-    return world
 
 
 def _capture(client: TestClient, path: str) -> dict:
@@ -306,7 +257,7 @@ def _seed_then_read_only(request, *paths: Path) -> list[World]:
     worlds = []
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
-        worlds.append(_seed_world(path))
+        worlds.append(seed_frontend_world(path))
     # From here on only reads: generation and writable connections explode.
     request.getfixturevalue("generation_forbidden")
     return worlds
