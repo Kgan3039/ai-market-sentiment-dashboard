@@ -47,9 +47,14 @@ theme IDs and summary so a fixture-mode response fails readiness. A second
 instance uses a missing temporary DB to exercise real `503` responses. The
 populated instance can also select a missing DB for one explicitly marked
 ticker-themes request; the bootstrap and other ticker requests stay healthy.
-Both use a fixed market-hours reader clock. The launcher bypasses the legacy
-prediction startup hook on current main; it does not exercise the pilot
-deployment or run any scheduled/provider stage.
+Both use a fixed market-hours reader clock and the production
+`API_SERVING_PROFILE=phase0`, selected after scrubbing the environment and
+before importing the application. Uvicorn runs the normal ASGI lifespan;
+the profile itself excludes legacy routers and prediction prewarming.
+The browser suite checks `/openapi.json` exposes exactly `/test` and the
+three narrative endpoints. FastAPI's documentation UI, static assets, and
+test-only gates are not documented API operations. The harness does not
+exercise pilot deployment or run any scheduled/provider stage.
 
 Package and browser downloads happen at setup. The server starts with
 `env -i` and Python `-I -B`, ignoring inherited Python startup settings

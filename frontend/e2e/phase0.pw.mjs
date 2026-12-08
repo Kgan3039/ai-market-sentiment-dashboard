@@ -30,6 +30,16 @@ async function openOfflineSource(page, qa, link, url) {
 }
 
 test.beforeAll(async ({ request }) => {
+  // Docs and the QA gate/static routes are not part of the documented API.
+  const schema = await request.get('/openapi.json')
+  expect(schema.status()).toBe(200)
+  expect(Object.keys((await schema.json()).paths).sort()).toEqual([
+    '/api/v1/meta/status',
+    '/api/v1/tickers',
+    '/api/v1/tickers/{ticker}/themes',
+    '/test',
+  ])
+
   // Playwright's server probe checks liveness; this HTTP assertion proves
   // that the real API is using the seeded SQLite DB and current A3 artifact.
   const response = await request.get(themes('TSLA'))

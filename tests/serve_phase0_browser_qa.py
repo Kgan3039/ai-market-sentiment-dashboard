@@ -85,6 +85,7 @@ def serve(port: int, unavailable: bool, scratch: Path) -> None:
         TMPDIR=str(scratch),
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
+        API_SERVING_PROFILE="phase0",
         PHASE0_NARRATIVE_SOURCE="sqlite",
     )
     os.chdir(scratch)
@@ -151,10 +152,9 @@ def serve(port: int, unavailable: bool, scratch: Path) -> None:
         return {"released": True}
 
     app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True))
-    # Current main's only startup work prewarms legacy prediction artifacts.
-    # Browser QA does not exercise that path or register a substitute startup.
+    # Exercise the real Phase 0 app's ASGI startup and shutdown.
     uvicorn.run(
-        app, host="127.0.0.1", port=port, lifespan="off", loop="asyncio", ws="none"
+        app, host="127.0.0.1", port=port, lifespan="on", loop="asyncio", ws="none"
     )
 
 
