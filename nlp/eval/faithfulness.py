@@ -108,11 +108,13 @@ from nlp.eval.review import (
     ReviewSamplingError,
     RoundResult,
     SheetSpec,
+    _carries_credential,
     _clean,
     _normalized_days,
     _require_clean_identifier,
     _sha256_file,
     _sha256_text,
+    _theme_build_facts,
     canonical_json,
     classify_origin,
     code_identity,
@@ -540,50 +542,6 @@ def _policy_record(policy: GenerationPolicy) -> dict[str, Any]:
 
 def _run_facts(run: Any) -> dict[str, Any] | None:
     return None if run is None else run.as_facts()
-
-
-def _carries_credential(value: Any) -> bool:
-    if isinstance(value, str):
-        return contains_credential(value)
-    if isinstance(value, Mapping):
-        return any(_carries_credential(v) for v in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_carries_credential(v) for v in value)
-    return False
-
-
-def _theme_build_facts(population: Any) -> dict[str, Any] | None:
-    """The theme set's build binding and what verifying it needs, as plain data.
-
-    ``current_story_signature`` was read in the same snapshot as the
-    binding, so comparing the two offline is comparing one moment.
-    """
-
-    theme_set = population.theme_set
-    if theme_set is None:
-        return None
-    return {
-        "theme_set_id": theme_set.theme_set_id,
-        "ticker": population.ticker,
-        "trading_day": population.trading_day,
-        "pipeline_version": population.pipeline_version,
-        "build_run_id": theme_set.build_run_id,
-        "build_story_signature": theme_set.build_story_signature,
-        "build_story_signature_version": theme_set.build_story_signature_version,
-        "current_story_signature": population.stories.signature,
-        "run": _run_facts(theme_set.build_run),
-        "themes": [
-            {
-                "theme_id": theme.theme_id,
-                "fingerprint": theme.fingerprint,
-                "story_ids": list(theme.story_ids),
-                "member_keys": list(theme.member_keys),
-            }
-            for theme in sorted(
-                population.themes, key=lambda t: (t.salience_rank, t.theme_id)
-            )
-        ],
-    }
 
 
 def _partition_theme_build(population: Any) -> dict[str, Any] | None:
