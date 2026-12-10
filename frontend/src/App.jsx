@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import "./App.css";
 import { API_BASE } from "./api";
 
+const REFRESH_INTERVAL_MS = 60_000;
+
 function formatTickerLabel(ticker) {
   return ticker.company_name ? `${ticker.ticker} — ${ticker.company_name}` : ticker.ticker;
 }
@@ -18,7 +20,7 @@ function formatTime(value) {
 }
 
 async function requestJson(path, signal) {
-  const response = await fetch(`${API_BASE}${path}`, { signal });
+  const response = await fetch(`${API_BASE}${path}`, { signal, cache: "no-store" });
   if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
   return response.json();
 }
@@ -122,35 +124,52 @@ export default function App() {
   const [tickers, setTickers] = useState([]);
   const [activeTicker, setActiveTicker] = useState("TSLA");
   const [themesPayload, setThemesPayload] = useState(null);
-  const [metaStatus, setMetaStatus] = useState(null);
   const [pageMetaError, setPageMetaError] = useState(false);
   const [themeErrorTicker, setThemeErrorTicker] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    function refreshIfVisible() {
+      if (document.visibilityState === "visible") setRefresh((value) => value + 1);
+    }
+
+    document.title = "Ticker Narratives";
+    const timer = window.setInterval(refreshIfVisible, REFRESH_INTERVAL_MS);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    document.title = "Ticker Narratives";
 
     async function loadPageMeta() {
       try {
-        const [tickerPayload, statusPayload] = await Promise.all([
+        // Status remains an availability check; freshness on this page is per ticker.
+        const [tickerPayload] = await Promise.all([
           requestJson("/api/v1/tickers", controller.signal),
           requestJson("/api/v1/meta/status", controller.signal),
         ]);
+        if (controller.signal.aborted) return;
         setTickers(tickerPayload.tickers);
-        setMetaStatus(statusPayload);
+        setPageMetaError(false);
         setActiveTicker((currentTicker) =>
           tickerPayload.tickers.some((ticker) => ticker.ticker === currentTicker)
             ? currentTicker
             : tickerPayload.tickers[0]?.ticker || "TSLA"
         );
       } catch (requestError) {
-        if (requestError.name !== "AbortError") setPageMetaError(true);
+        if (!controller.signal.aborted && requestError.name !== "AbortError") {
+          setPageMetaError(true);
+        }
       }
     }
 
     loadPageMeta();
     return () => controller.abort();
-  }, []);
+  }, [refresh]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -159,11 +178,12 @@ export default function App() {
       try {
         const payload = await requestJson(`/api/v1/tickers/${activeTicker}/themes`, controller.signal);
         if (!controller.signal.aborted) {
+          if (payload.ticker !== activeTicker) throw new Error("Ticker response did not match request");
           setThemesPayload(payload);
           setThemeErrorTicker(null);
         }
       } catch (requestError) {
-        if (requestError.name !== "AbortError") {
+        if (!controller.signal.aborted && requestError.name !== "AbortError") {
           setThemesPayload(null);
           setThemeErrorTicker(activeTicker);
         }
@@ -172,15 +192,16 @@ export default function App() {
 
     loadThemes();
     return () => controller.abort();
-  }, [activeTicker]);
+  }, [activeTicker, refresh]);
 
   const activeTickerData = tickers.find((ticker) => ticker.ticker === activeTicker);
-  const dataAsOf = themesPayload?.data_as_of || metaStatus?.data_as_of;
-  const isStale = metaStatus?.is_stale || activeTickerData?.is_stale;
+  const currentThemes = themesPayload?.ticker === activeTicker ? themesPayload : null;
+  const dataAsOf = currentThemes?.data_as_of || activeTickerData?.data_as_of;
+  const staleAsOf = activeTickerData?.is_stale ? activeTickerData.data_as_of : null;
   const activeLabel = formatTickerLabel(activeTickerData || { ticker: activeTicker });
   const hasThemeError = themeErrorTicker === activeTicker;
   const hasError = pageMetaError || hasThemeError;
-  const isLoading = !hasError && themesPayload?.ticker !== activeTicker;
+  const isLoading = !hasError && !currentThemes;
 
   return (
     <main className="narratives-app">
@@ -192,8 +213,8 @@ export default function App() {
         <p className="data-stamp">Data as of {formatTime(dataAsOf)}</p>
       </header>
 
-      {isStale ? (
-        <p className="stale-banner">Data may be delayed. Last successful update: {formatTime(dataAsOf)}.</p>
+      {staleAsOf ? (
+        <p className="stale-banner">Data may be delayed. Last successful update: {formatTime(staleAsOf)}.</p>
       ) : null}
 
       <nav className="ticker-tabs" aria-label="Ticker Narratives">
@@ -219,28 +240,28 @@ export default function App() {
       {isLoading ? <section className="state-card">Loading current coverage…</section> : null}
       {hasError ? <section className="state-card error">Coverage is temporarily unavailable. Please try again shortly.</section> : null}
 
-      {!isLoading && !hasError && themesPayload?.themes.length === 0 && !themesPayload.other_coverage?.story_count ? (
+      {!hasError && currentThemes?.themes.length === 0 && !currentThemes.other_coverage?.story_count ? (
         <section className="state-card">
           <p>No current coverage for {activeTicker}.</p>
           <p>Check back after the next update.</p>
         </section>
       ) : null}
 
-      {!isLoading && !hasError && themesPayload?.themes.length ? (
+      {!hasError && currentThemes?.themes.length ? (
         <section className="theme-grid">
-          {themesPayload.themes.map((theme) => (
+          {currentThemes.themes.map((theme) => (
             <ThemeCard key={theme.id} theme={theme} />
           ))}
         </section>
       ) : null}
 
-      {!isLoading && !hasError && themesPayload?.other_coverage?.story_count ? (
+      {!hasError && currentThemes?.other_coverage?.story_count ? (
         <section className="other-coverage">
           <div>
             <p className="eyebrow">Other coverage</p>
             <h2>Other coverage</h2>
           </div>
-          <StoryList stories={themesPayload.other_coverage.stories} />
+          <StoryList stories={currentThemes.other_coverage.stories} />
         </section>
       ) : null}
 

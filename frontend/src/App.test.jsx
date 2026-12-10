@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import App from "./App";
 import { resolveApiBaseUrl } from "./api";
@@ -49,10 +49,10 @@ function makeThemePayload(overrides = {}) {
   };
 }
 
-function jsonResponse(payload, ok = true) {
+function jsonResponse(payload, ok = true, status = ok ? 200 : 500) {
   return Promise.resolve({
     ok,
-    status: ok ? 200 : 500,
+    status,
     json: async () => payload,
   });
 }
@@ -60,6 +60,7 @@ function jsonResponse(payload, ok = true) {
 function mockApi({
   themePayload = makeThemePayload(),
   themePayloads = {},
+  tickerItems = tickers,
   status = {},
   fail = false,
 } = {}) {
@@ -67,7 +68,7 @@ function mockApi({
     "fetch",
     vi.fn((url) => {
       if (fail) return jsonResponse({ detail: "Temporary failure" }, false);
-      if (url.endsWith("/api/v1/tickers")) return jsonResponse({ data_as_of: dataAsOf, tickers });
+      if (url.endsWith("/api/v1/tickers")) return jsonResponse({ data_as_of: dataAsOf, tickers: tickerItems });
       if (url.endsWith("/api/v1/meta/status")) {
         return jsonResponse({ data_as_of: dataAsOf, is_stale: false, last_runs: [], ...status });
       }
@@ -87,6 +88,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("Ticker Narratives states", () => {
@@ -180,13 +182,75 @@ describe("Ticker Narratives states", () => {
   });
 
   it("renders the stale banner from API freshness data", async () => {
-    mockApi({ status: { is_stale: true } });
+    mockApi({
+      tickerItems: tickers.map((item) =>
+        item.ticker === "TSLA" ? { ...item, is_stale: true } : item,
+      ),
+    });
 
     render(<App />);
 
     expect(
       await screen.findByText(/Data may be delayed\. Last successful update: \d{2}:\d{2}\./),
     ).toBeInTheDocument();
+  });
+
+  it("does not borrow a stale flag from the global pipeline status", async () => {
+    mockApi({ status: { is_stale: true } });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Delivery updates" });
+    expect(screen.queryByText(/Data may be delayed/)).not.toBeInTheDocument();
+  });
+
+  it("refreshes visible coverage each minute and refreshes again on return", async () => {
+    vi.useFakeTimers();
+    let visibility = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    let stale = false;
+    let unavailable = false;
+    let payload = makeThemePayload();
+    const fetchMock = vi.fn((url) => {
+      if (unavailable) return jsonResponse({}, false, 503);
+      if (url.endsWith("/tickers")) {
+        return jsonResponse({ tickers: [{ ...tickers[0], data_as_of: payload.data_as_of, is_stale: stale }] });
+      }
+      if (url.endsWith("/meta/status")) return jsonResponse({ is_stale: stale });
+      return jsonResponse(payload);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { unmount } = render(<App />);
+    await act(async () => {});
+    expect(screen.getByRole("heading", { name: "Delivery updates" })).toBeVisible();
+    expect(screen.queryByText(/Data may be delayed/)).not.toBeInTheDocument();
+
+    stale = true;
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText(/Data may be delayed/)).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+
+    visibility = "hidden";
+    await act(async () => vi.advanceTimersByTimeAsync(120_000));
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+
+    visibility = "visible";
+    stale = false;
+    payload = makeThemePayload({ data_as_of: "2026-07-15T16:45:00Z", themes: [] });
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+    expect(screen.getByText("No current coverage for TSLA.")).toBeVisible();
+    expect(screen.queryByText(/Data may be delayed/)).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(9);
+
+    unavailable = true;
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText(/Coverage is temporarily unavailable/)).toBeVisible();
+    unavailable = false;
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText("No current coverage for TSLA.")).toBeVisible();
+    expect(screen.queryByText(/Coverage is temporarily unavailable/)).not.toBeInTheDocument();
+
+    unmount();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetchMock).toHaveBeenCalledTimes(15);
   });
 
   it("renders the degraded state without an uncited summary", async () => {
