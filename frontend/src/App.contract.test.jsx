@@ -230,6 +230,35 @@ describe("Ticker Narratives against the real SQLite-backed API contract", () => 
     expect(screen.queryByText(STALE_COPY)).not.toBeInTheDocument();
   });
 
+  it("shows only the selected ticker's timestamps while its themes are pending", async () => {
+    let releaseAapl;
+    const pendingAapl = new Promise((resolve) => {
+      releaseAapl = () => resolve(responses.themes_AAPL);
+    });
+    const format = (value) => new Intl.DateTimeFormat("en-US", {
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    }).format(new Date(value));
+    const tslaTime = format(themesFor("TSLA").data_as_of);
+    const aaplTime = format(themesFor("AAPL").data_as_of);
+    expect(tslaTime).not.toBe(aaplTime);
+
+    serveContract({ "/api/v1/tickers/AAPL/themes": () => pendingAapl });
+    render(<App />);
+    await themeCard(themesFor("TSLA").themes[0].label);
+    expect(screen.getByText(`Data as of ${tslaTime}`)).toBeVisible();
+
+    await selectTicker("AAPL");
+    expect(screen.getByText("Loading current coverage…")).toBeVisible();
+    expect(screen.queryByText(`Data as of ${tslaTime}`)).not.toBeInTheDocument();
+    expect(screen.getByText(`Data as of ${aaplTime}`)).toBeVisible();
+    expect(screen.getByText(STALE_COPY)).toHaveTextContent(aaplTime);
+    expect(screen.queryAllByRole("article")).toHaveLength(0);
+
+    await act(async () => releaseAapl());
+    expect(await themeCard(themesFor("AAPL").themes[0].label)).toBeVisible();
+    expect(screen.getByText(STALE_COPY)).toHaveTextContent(aaplTime);
+  });
+
   it("shows the error state and no data when every endpoint returns the real 503", async () => {
     const unavailable = responses.unavailable;
     expect(unavailable.status).toBe(503);
